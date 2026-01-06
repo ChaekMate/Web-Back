@@ -30,6 +30,26 @@ class BookService:
             .all()
     
     @staticmethod
+    def get_new_books(db: Session, limit: int = 20, offset: int = 0) -> List[Book]:
+        """
+        신간 도서 조회
+        - id 기준 최신순 정렬 (최근 추가된 도서)
+        
+        Args:
+            db: 데이터베이스 세션
+            limit: 조회할 도서 개수 (기본값: 20)
+            offset: 건너뛸 개수 (기본값: 0)
+            
+        Returns:
+            신간 도서 목록
+        """
+        return db.query(Book)\
+            .order_by(Book.id.desc())\
+            .offset(offset)\
+            .limit(limit)\
+            .all()
+    
+    @staticmethod
     def get_theme_books(db: Session, theme: str, limit: int = 6) -> List[Book]:
         """
         테마별 도서 조회
