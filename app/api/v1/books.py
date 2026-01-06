@@ -64,6 +64,27 @@ def get_popular_books(
         "success": True,
         "data": [serialize_book(book) for book in books]
     }
+    
+@router.get("/new")
+def get_new_books(
+    limit: int = Query(default=20, ge=1, le=100, description="조회할 도서 개수"),
+    offset: int = Query(default=0, ge=0, description="건너뛸 개수"),
+    db: Session = Depends(get_db)
+):
+    """
+    신간 도서 목록 조회
+    - **limit**: 조회할 도서 개수 (기본값: 20, 최대: 100)
+    - **offset**: 건너뛸 개수 (페이지네이션용)
+    - id 기준 최신순 정렬
+    """
+    books = BookService.get_new_books(db, limit, offset)
+    total = db.query(Book).count()
+    
+    return {
+        "success": True,
+        "data": books,
+        "total": total
+    }
 
 
 @router.get("/theme/{theme}")
@@ -204,3 +225,4 @@ def compare_books(
         "books": books_data,
         "not_found_ids": not_found_ids if not_found_ids else []
     }
+
