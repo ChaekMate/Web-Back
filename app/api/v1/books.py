@@ -14,7 +14,7 @@ from app.schemas.compare import BookCompareRequest
 router = APIRouter()
 
 # 허용된 테마 목록
-ALLOWED_THEMES = ["work", "healing", "growth"]
+ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 
 
 def serialize_book(book: Book) -> dict:
