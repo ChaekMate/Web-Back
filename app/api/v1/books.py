@@ -131,6 +131,38 @@ def get_curator_picks(
         "data": [serialize_book(book) for book in books]
     }
 
+@router.get("/by-age")
+def get_books_by_age(
+    age: str = Query(..., description="연령대 (20s, 30s, 40s, 50s)"),
+    limit: int = Query(default=4, ge=1, le=50, description="조회할 도서 개수"),
+    db: Session = Depends(get_db)
+):
+    """
+    연령별 추천 도서 조회
+    
+    - **age**: 연령대 (20s, 30s, 40s, 50s)
+    - **limit**: 조회할 도서 개수 (기본값: 4, 최대: 50)
+    
+    연령대별 테마 매핑:
+    - 20대: 자기계발 (growth)
+    - 30대: 일과 성장 (work)
+    - 40대/50대: 힐링과 위로 (healing)
+    """
+    # 허용된 연령대 검증
+    allowed_ages = ["20s", "30s", "40s", "50s"]
+    if age not in allowed_ages:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid age. Allowed values: {', '.join(allowed_ages)}"
+        )
+    
+    books = BookService.get_books_by_age(db, age, limit)
+    
+    return {
+        "success": True,
+        "age": age,
+        "data": [serialize_book(book) for book in books]
+    }
 
 @router.get("/search")
 def search_books(
