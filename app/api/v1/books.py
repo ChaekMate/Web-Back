@@ -22,7 +22,7 @@ def serialize_book(book: Book) -> dict:
     return {
         "id": book.id,
         "title": book.title,
-        "author": book.author,
+        "author": book.author.replace("^", ", ") if book.author else "",
         "publisher": book.publisher,
         "isbn": book.isbn,
         "cover_image": book.cover_image,
