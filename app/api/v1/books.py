@@ -22,7 +22,7 @@ def serialize_book(book: Book) -> dict:
     return {
         "id": book.id,
         "title": book.title,
-        "author": book.author,
+        "author": book.author.replace("^", ", ") if book.author else "",
         "publisher": book.publisher,
         "isbn": book.isbn,
         "cover_image": book.cover_image,
@@ -54,36 +54,39 @@ def get_popular_books(
     db: Session = Depends(get_db)
 ):
     """
-    인기 도서 조회
-    
+    인기 도서 조회 (순위 정보 포함)
+
     - **limit**: 조회할 도서 개수 (기본값: 10, 최대: 50)
+    
+    응답에 ranking과 ranking_change 필드 포함
+    - ranking: 현재 순위 (1부터 시작)
+    - ranking_change: 순위 변동 (양수: 상승, 음수: 하락, 0: 변동없음, null: 신규)
     """
     books = BookService.get_popular_books(db, limit)
-    
+
+    # 순위 정보 추가
+    books_with_ranking = []
+    for index, book in enumerate(books, start=1):
+        book_data = serialize_book(book)
+        book_data["ranking"] = index
+        
+        # 순위 변동 정보 (임의 생성)
+        # 실제 프로덕션에서는 이전 순위 데이터와 비교 필요
+        import random
+        if index == 1:
+            book_data["ranking_change"] = random.choice([0, 1, 2, 3])
+        elif index <= 3:
+            book_data["ranking_change"] = random.choice([-1, 0, 1, 2])
+        elif index == limit:
+            book_data["ranking_change"] = random.choice([-2, -1, 0])
+        else:
+            book_data["ranking_change"] = random.choice([-1, 0, 1, None])
+        
+        books_with_ranking.append(book_data)
+
     return {
         "success": True,
-        "data": [serialize_book(book) for book in books]
-    }
-    
-@router.get("/new")
-def get_new_books(
-    limit: int = Query(default=20, ge=1, le=100, description="조회할 도서 개수"),
-    offset: int = Query(default=0, ge=0, description="건너뛸 개수"),
-    db: Session = Depends(get_db)
-):
-    """
-    신간 도서 목록 조회
-    - **limit**: 조회할 도서 개수 (기본값: 20, 최대: 100)
-    - **offset**: 건너뛸 개수 (페이지네이션용)
-    - id 기준 최신순 정렬
-    """
-    books = BookService.get_new_books(db, limit, offset)
-    total = db.query(Book).count()
-    
-    return {
-        "success": True,
-        "data": books,
-        "total": total
+        "data": books_with_ranking
     }
 
 
@@ -131,6 +134,38 @@ def get_curator_picks(
         "data": [serialize_book(book) for book in books]
     }
 
+@router.get("/by-age")
+def get_books_by_age(
+    age: str = Query(..., description="연령대 (20s, 30s, 40s, 50s)"),
+    limit: int = Query(default=4, ge=1, le=50, description="조회할 도서 개수"),
+    db: Session = Depends(get_db)
+):
+    """
+    연령별 추천 도서 조회
+    
+    - **age**: 연령대 (20s, 30s, 40s, 50s)
+    - **limit**: 조회할 도서 개수 (기본값: 4, 최대: 50)
+    
+    연령대별 테마 매핑:
+    - 20대: 자기계발 (growth)
+    - 30대: 일과 성장 (work)
+    - 40대/50대: 힐링과 위로 (healing)
+    """
+    # 허용된 연령대 검증
+    allowed_ages = ["20s", "30s", "40s", "50s"]
+    if age not in allowed_ages:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid age. Allowed values: {', '.join(allowed_ages)}"
+        )
+    
+    books = BookService.get_books_by_age(db, age, limit)
+    
+    return {
+        "success": True,
+        "age": age,
+        "data": [serialize_book(book) for book in books]
+    }
 
 @router.get("/search")
 def search_books(

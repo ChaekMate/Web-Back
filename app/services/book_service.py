@@ -156,3 +156,41 @@ class BookService:
         # 요청한 순서대로 정렬
         book_dict = {book.id: book for book in books}
         return [book_dict[book_id] for book_id in book_ids if book_id in book_dict]
+    
+    @staticmethod
+    def get_books_by_age(db: Session, age: str, limit: int = 4) -> List[Book]:
+        """
+        연령별 추천 도서 조회
+        
+        연령대별 테마 매핑:
+        - 20s: growth (자기계발)
+        - 30s: work (일과 성장)
+        - 40s: healing (힐링과 위로)
+        - 50s: healing (힐링과 위로)
+        
+        Args:
+            db: 데이터베이스 세션
+            age: 연령대 (20s, 30s, 40s, 50s)
+            limit: 조회할 도서 개수 (기본값: 4)
+        
+        Returns:
+            연령별 추천 도서 목록
+        """
+        # 연령대별 테마 매핑
+        age_theme_map = {
+            "20s": "growth",
+            "30s": "work",
+            "40s": "healing",
+            "50s": "healing"
+        }
+        
+        theme = age_theme_map.get(age)
+        
+        if not theme:
+            return []
+        
+        return db.query(Book)\
+            .filter(Book.theme == theme)\
+            .order_by(Book.rating.desc())\
+            .limit(limit)\
+            .all()
