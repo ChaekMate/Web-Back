@@ -5,7 +5,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List
-
+from pydantic import BaseModel
 from app.core.database import get_db
 from app.models.book import Book
 from app.services.book_service import BookService
@@ -30,8 +30,6 @@ def serialize_book(book: Book) -> dict:
         "price": book.price,
         "rating": book.rating,
         "theme": book.theme,
-        "is_popular": book.is_popular,
-        "is_curator_pick": book.is_curator_pick,
         "published_date": str(book.published_date) if book.published_date else None,
         "page_count": book.page_count
     }
@@ -259,5 +257,47 @@ def compare_books(
         "comparison_summary": comparison_summary,
         "books": books_data,
         "not_found_ids": not_found_ids if not_found_ids else []
+    }
+
+class ClickTrackRequest(BaseModel):
+    """클릭 추적 요청"""
+    platform: str  # "coupang", "aladin", "yes24", "kyobo"
+
+@router.post("/{book_id}/track-click")
+async def track_affiliate_click(
+    book_id: int,
+    request: ClickTrackRequest,
+    db: Session = Depends(get_db)
+):
+    """제휴 링크 클릭 추적"""
+    book = db.query(Book).filter(Book.id == book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+    
+    # 클릭 수 증가
+    book.click_count += 1
+    db.commit()
+    
+    # 해당 플랫폼 링크 반환
+    links = {
+        "coupang": book.coupang_link,
+        "aladin": book.aladin_link,
+        "yes24": book.yes24_link,
+        "kyobo": book.kyobo_link
+    }
+    
+    platform_link = links.get(request.platform)
+    
+    if not platform_link:
+        raise HTTPException(
+            status_code=404, 
+            detail=f"{request.platform} link not available"
+        )
+    
+    return {
+        "success": True,
+        "platform": request.platform,
+        "redirect_url": platform_link,
+        "message": f"{request.platform} 페이지로 이동합니다"
     }
 
