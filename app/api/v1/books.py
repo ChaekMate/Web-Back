@@ -4,13 +4,14 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func  # ✨ 추가!
-from typing import List
+from sqlalchemy import func
+from typing import List, Optional
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.models.book import Book
 from app.services.book_service import BookService
 from app.schemas.compare import BookCompareRequest
+from datetime import datetime, timedelta
 
 router = APIRouter()
 
@@ -190,7 +191,98 @@ def search_books(
         "data": [serialize_book_summary(book) for book in books],
     }
 
+# app/api/v1/books.py
 
+@router.get("/new-books")
+def get_new_books_filtered(
+    period: Optional[str] = Query(None, regex="^(week|month|three-months)$", description="기간 (week, month, three-months) - 미지정시 전체"),  # ✨ None이 기본값
+    category: Optional[str] = Query(None, description="카테고리 필터"),
+    sort: str = Query("recent", regex="^(recent|popular|review|price-low|price-high)$", description="정렬 방식"),
+    page: int = Query(1, ge=1, description="페이지 번호"),
+    limit: int = Query(9, ge=1, le=100, description="페이지당 항목 수"),
+    db: Session = Depends(get_db)
+):
+    """
+    도서 목록 조회 (필터링 및 정렬 지원)
+    
+    - **period**: 기간 필터 (선택사항)
+        - None: 전체 도서
+        - week: 이번주 (최근 7일)
+        - month: 이번달 (최근 30일)
+        - three-months: 최근 3개월 (최근 90일)
+    """
+    try:
+        # ✨ 기본 쿼리 - 모든 도서
+        query = db.query(Book)
+        
+        # ✨ period가 지정된 경우에만 기간 필터 적용
+        if period:
+            today = datetime.now()
+            if period == "week":
+                start_date = today - timedelta(days=7)
+            elif period == "month":
+                start_date = today - timedelta(days=30)
+            elif period == "three-months":
+                start_date = today - timedelta(days=90)
+            else:
+                # 잘못된 period 값
+                start_date = None
+            
+            if start_date:
+                query = query.filter(Book.published_date >= start_date.date())
+                print(f"📅 기간 필터 적용: {period} (시작일: {start_date.date()})")
+        else:
+            print(f"📅 기간 필터 없음 - 전체 도서 조회")
+        
+        # 카테고리 필터
+        if category and category != "all":
+            query = query.filter(Book.category == category)
+            print(f"🔍 카테고리 필터 적용: {category}")
+        
+        # 정렬
+        if sort == "recent":
+            query = query.order_by(Book.published_date.desc())
+        elif sort == "popular":
+            query = query.order_by(Book.rating.desc(), Book.click_count.desc())
+        elif sort == "review":
+            query = query.order_by(Book.rating.desc())
+        elif sort == "price-low":
+            query = query.order_by(Book.price.asc())
+        elif sort == "price-high":
+            query = query.order_by(Book.price.desc())
+        
+        # 전체 개수
+        total = query.count()
+        print(f"📊 필터 후 전체 개수: {total}")
+        
+        # 페이지네이션
+        offset = (page - 1) * limit
+        books = query.offset(offset).limit(limit).all()
+        
+        print(f"📚 반환된 도서 개수: {len(books)}")
+        
+        return {
+            "success": True,
+            "data": [serialize_book_summary(book) for book in books],
+            "pagination": {
+                "total": total,
+                "page": page,
+                "limit": limit,
+                "total_pages": (total + limit - 1) // limit if total > 0 else 0
+            },
+            "filters": {
+                "period": period,
+                "category": category,
+                "sort": sort
+            }
+        }
+        
+    except Exception as e:
+        print(f"❌ 에러: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+    
 @router.get("/{book_id}/related")
 def get_related_books(
     book_id: int,
