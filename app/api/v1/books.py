@@ -143,6 +143,35 @@ def get_books_by_age(
         "data": [serialize_book_summary(book) for book in books],
     }
 
+@router.get("/new")
+def get_new_books(
+    limit: int = Query(default=20, ge=1, le=100, description="조회할 도서 개수"),
+    offset: int = Query(default=0, ge=0, description="건너뛸 개수"),
+    db: Session = Depends(get_db)
+):
+    """
+    신간 도서 조회
+    
+    - **limit**: 조회할 도서 개수 (기본값: 20, 최대: 100)
+    - **offset**: 건너뛸 개수 (페이지네이션용, 기본값: 0)
+    """
+    # 출간일 기준 최신순 정렬
+    books = (
+        db.query(Book)
+        .order_by(Book.published_date.desc())
+        .limit(limit)
+        .offset(offset)
+        .all()
+    )
+    
+    # 전체 개수
+    total = db.query(Book).count()
+    
+    return {
+        "success": True,
+        "total": total,
+        "data": [serialize_book_summary(book) for book in books]
+    }
 
 @router.get("/search")
 def search_books(
