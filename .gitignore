@@ -73,3 +73,6 @@ ENV/
 .DS_Store
 Thumbs.db
 venv_temp/
+__pycache__/
+*.pyc
+*.pyc
