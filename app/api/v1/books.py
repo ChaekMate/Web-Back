@@ -131,51 +131,89 @@ def get_popular_books(
 @router.get("/theme/{theme}")
 def get_theme_books(
     theme: str,
-    limit: int = Query(default=6, ge=1, le=50, description="조회할 도서 개수"),
+    sort: str = Query(
+        "popular", pattern="^(popular|recent|review|rating|price-low|price-high)$"
+    ),
+    page: int = Query(1, ge=1, description="페이지 번호"),
+    limit: int = Query(20, ge=1, le=100, description="페이지당 도서 개수"),
     db: Session = Depends(get_db),
 ):
-    """테마별 도서 조회"""
+    """테마별 도서 조회 (정렬 지원)"""
     if theme not in ALLOWED_THEMES:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid theme. Allowed themes: {', '.join(ALLOWED_THEMES)}",
         )
 
-    books = BookService.get_theme_books(db, theme, limit)
+    # 기본 쿼리
+    query = db.query(Book).filter(Book.theme == theme)
+
+    # 정렬
+    if sort == "popular":
+        query = query.order_by(Book.rating.desc(), Book.click_count.desc())
+    elif sort == "recent":
+        query = query.order_by(Book.published_date.desc())
+    elif sort == "review":
+        query = query.order_by(Book.rating.desc())
+    elif sort == "rating":
+        query = query.order_by(Book.rating.desc())
+    elif sort == "price-low":
+        query = query.order_by(Book.price.asc())
+    elif sort == "price-high":
+        query = query.order_by(Book.price.desc())
+
+    # 전체 개수
+    total = query.count()
+
+    # 페이지네이션
+    offset = (page - 1) * limit
+    books = query.offset(offset).limit(limit).all()
+
     return {
         "success": True,
         "data": [serialize_book_summary(book) for book in books],
+        "pagination": {
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "total_pages": (total + limit - 1) // limit if total > 0 else 0,
+        },
+        "filters": {"theme": theme, "sort": sort},
     }
 
 
 @router.get("/curator-picks")
 async def get_curator_picks(
-    limit: int = Query(3, ge=1, le=10),
-    db: Session = Depends(get_db)
+    limit: int = Query(3, ge=1, le=10), db: Session = Depends(get_db)
 ):
     """큐레이터 추천 도서 (AI 멘트 포함)"""
     try:
         from app.core.config import curator_service
-        
+
         # 1. DB에서 테마별로 책 가져오기
         themes = ["work", "healing", "growth", "goals"]
         books_per_theme = (limit // len(themes)) + 1
-        
+
         all_books = []
         for theme in themes:
-            theme_books = db.query(Book).filter(
-                Book.theme == theme
-            ).order_by(func.random()).limit(books_per_theme).all()
+            theme_books = (
+                db.query(Book)
+                .filter(Book.theme == theme)
+                .order_by(func.random())
+                .limit(books_per_theme)
+                .all()
+            )
             all_books.extend(theme_books)
-        
+
         # 2. limit 만큼만 랜덤 선택
         import random
+
         random.shuffle(all_books)
         selected_books = all_books[:limit]
-        
+
         if not selected_books:
             return {"success": True, "data": []}
-        
+
         # 3. 도서 정보를 딕셔너리로 변환
         books_data = [
             {
@@ -186,16 +224,18 @@ async def get_curator_picks(
                 "price": book.price,
                 "cover_image": book.cover_image,
                 "theme": book.theme,
-                "description": book.description
+                "description": book.description,
             }
             for book in selected_books
         ]
-        
+
         print(f"📚 선택된 책: {[b['title'] for b in books_data]}")
-        
+
         # 4. AI가 책을 분석하고 큐레이터 지정 + 멘트 생성
-        curator_recommendations = curator_service.generate_comments_for_books(books_data)
-        
+        curator_recommendations = curator_service.generate_comments_for_books(
+            books_data
+        )
+
         # 5. 응답 데이터 구성
         response_data = []
         for book_data, curator_rec in zip(books_data, curator_recommendations):
@@ -204,44 +244,47 @@ async def get_curator_picks(
                 "curator_name": curator_rec["curator_name"],
                 "curator_specialty": curator_rec["curator_specialty"],
                 "curator_avatar": curator_rec["curator_avatar"],
-                "curator_comment": curator_rec["comment"]
+                "curator_comment": curator_rec["comment"],
             }
             response_data.append(combined_data)
-            
+
             # 로그 출력
             print(f"✅ {book_data['title']}")
             print(f"   큐레이터: {curator_rec['curator_name']}")
             print(f"   멘트: {curator_rec['comment'][:50]}...")
-        
-        return {
-            "success": True,
-            "data": response_data
-        }
-        
+
+        return {"success": True, "data": response_data}
+
     except Exception as e:
         print(f"❌ 큐레이터 추천 로드 실패: {e}")
         import traceback
+
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/by-age")
 async def get_books_by_age(
     age: str = Query(..., pattern="^(10s|20s|30s|40s|50s)$"),
     limit: int = Query(10, ge=1, le=50),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """연령별 추천 도서 (랜덤)"""
     from app.utils.formatters import format_book_data
-    
+
     # ✅ random()으로 정렬하여 매번 다른 책 반환
-    books = db.query(Book).filter(
-        Book.age_group == age
-    ).order_by(func.random()).limit(limit).all()  # ✅ rating -> random()
-    
+    books = (
+        db.query(Book)
+        .filter(Book.age_group == age)
+        .order_by(func.random())
+        .limit(limit)
+        .all()
+    )  # ✅ rating -> random()
+
     return {
         "success": True,
         "age": age,
-        "data": [format_book_data(book) for book in books]
+        "data": [format_book_data(book) for book in books],
     }
 
 
@@ -292,6 +335,7 @@ def search_books(
         "offset": offset,
         "data": [serialize_book_summary(book) for book in books],
     }
+
 
 @router.get("/new-books")
 def get_new_books_filtered(
