@@ -30,11 +30,11 @@ class Book(Base):
     page_count = Column(Integer)
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
-    # 제휴 링크 필드
-    coupang_link = Column(String, nullable=True)      # 쿠팡 파트너스 링크
-    aladin_link = Column(String, nullable=True)       # 알라딘 링크
-    kyobo_link = Column(String, nullable=True)        # 교보문고 링크
-    yes24_link = Column(String, nullable=True)        # 예스24 링크
+    age_group = Column(String, nullable=True)  
+    coupang_link = Column(String, nullable=True)     
+    aladin_link = Column(String, nullable=True)      
+    kyobo_link = Column(String, nullable=True)      
+    yes24_link = Column(String, nullable=True)      
     # 추가 수익 추적
     click_count = Column(Integer, default=0)          # 클릭 수
     purchase_count = Column(Integer, default=0)       # 구매 전환 수 (쿠팡 API로 확인 가능)
