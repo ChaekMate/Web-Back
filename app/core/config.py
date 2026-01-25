@@ -1,59 +1,189 @@
-from pydantic_settings import BaseSettings
-from typing import List
+import os
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
 
+# .env 로드
+env_path = Path(__file__).parent.parent.parent / ".env"
+load_dotenv(env_path)
+print(f"📝 [config] .env 로드: {env_path}")
 
-class Settings(BaseSettings):
+class Settings:
     """애플리케이션 설정"""
     
-    # 프로젝트 기본 정보
+    # ==================== 기본 설정 ====================
     PROJECT_NAME: str = "ChaekMate API"
     VERSION: str = "1.0.0"
+    DEBUG: bool = os.getenv("DEBUG", "False").lower() in ("true", "1", "yes")
     API_V1_PREFIX: str = "/api/v1"
     
-    # 서버 설정
-    DEBUG: bool = True
-    HOST: str = "0.0.0.0"
-    PORT: int = 8000
+    # ==================== 서버 설정 ====================
+    HOST: str = os.getenv("HOST", "0.0.0.0")
+    PORT: int = int(os.getenv("PORT", "8000"))
     
-    # CORS
-    CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000"
+    # ==================== 데이터베이스 ====================
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
     
-    # 데이터베이스
-    DATABASE_URL: str
+    # ==================== 외부 API ====================
+    # Naver Books API
+    NAVER_CLIENT_ID: str = os.getenv("NAVER_CLIENT_ID", "")
+    NAVER_CLIENT_SECRET: str = os.getenv("NAVER_CLIENT_SECRET", "")
     
-    # Redis (향후 사용)
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # Google Gemini API
+    GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
     
-    # JWT 인증
-    SECRET_KEY: str
+    # ==================== CORS 설정 ====================
+    CORS_ORIGINS: list = [
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1:5173",
+    ]
+    
+    # ==================== 보안 설정 ====================
+    SECRET_KEY: str = os.getenv("SECRET_KEY", "your-secret-key-change-this-in-production")
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     
-    # OpenAI API (향후 사용)
-    OPENAI_API_KEY: str = ""
+    # ==================== AI Curator 설정 ====================
+    AI_CURATOR_PATH: str = os.getenv(
+        "AI_CURATOR_PATH",
+        str(Path(__file__).parent.parent.parent.parent / "AI" / "ai" / "curator")
+    )
     
-    # Anthropic Claude API (향후 사용)
-    ANTHROPIC_API_KEY: str = ""
+    # ==================== 파일 업로드 설정 ====================
+    UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", "uploads")
+    MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024  # 10MB
     
-    # Naver Book Search API
-    NAVER_CLIENT_ID: str = ""
-    NAVER_CLIENT_SECRET: str = ""
-    
-    # 파일 업로드
-    MAX_FILE_SIZE: int = 10485760
-    UPLOAD_DIR: str = "uploads/"
-    
-    @property
-    def cors_origins_list(self) -> List[str]:
-        """CORS origins를 리스트로 변환"""
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",")]
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
-        extra = "ignore"
+    # ==================== 페이징 설정 ====================
+    DEFAULT_PAGE_SIZE: int = 20
+    MAX_PAGE_SIZE: int = 100
 
-
-# 설정 인스턴스 생성
 settings = Settings()
+
+# ==================== 설정 확인 로그 ====================
+db_url = settings.DATABASE_URL[:30] if settings.DATABASE_URL else "None"
+print(f"🔍 DATABASE_URL 로드됨: {db_url}...")
+print(f"🔍 DEBUG 모드: {settings.DEBUG}")
+print(f"🔍 API PREFIX: {settings.API_V1_PREFIX}")
+
+# ==================== Curator AI Service 초기화 ====================
+curator_service = None
+
+try:
+    # AI 경로 확인
+    ai_path = Path(settings.AI_CURATOR_PATH)
+    print(f"🔍 AI Curator 경로: {ai_path}")
+    print(f"🔍 경로 존재: {ai_path.exists()}")
+    
+    if ai_path.exists():
+        # sys.path에 추가
+        if str(ai_path) not in sys.path:
+            sys.path.insert(0, str(ai_path))
+        
+        # gemini_service 임포트
+        from gemini_service import CuratorAIService
+        curator_service = CuratorAIService()
+        print("✅ Curator AI 로드 성공")
+    else:
+        print(f"⚠️ AI Curator 경로를 찾을 수 없음: {ai_path}")
+        raise FileNotFoundError(f"AI Curator path not found: {ai_path}")
+        
+except Exception as e:
+    print(f"❌ Curator AI 로드 실패: {e}")
+    
+    # 폴백: 더미 서비스 생성
+    class DummyCuratorService:
+        """폴백용 더미 큐레이터 서비스"""
+        
+        def __init__(self):
+            self.enabled = False
+            print("⚠️ Curator AI를 사용할 수 없어 더미 서비스를 초기화합니다.")
+            
+        def generate_comment_for_book(self, book: dict) -> dict:
+            """단일 도서에 대한 더미 큐레이터 추천"""
+            fallback_curators = [
+                {"name": "김서연", "specialty": "문학 전문", "avatar": "김"},
+                {"name": "이준호", "specialty": "자기계발 전문", "avatar": "이"},
+                {"name": "박민지", "specialty": "인문 전문", "avatar": "박"},
+                {"name": "최지훈", "specialty": "경영·경제 전문", "avatar": "최"},
+                {"name": "정수아", "specialty": "소설 전문", "avatar": "정"},
+            ]
+            
+            import random
+            curator = random.choice(fallback_curators)
+            
+            theme_comments = {
+                "work": "업무 효율을 높이고 커리어를 성장시키는 실용적인 인사이트가 가득합니다. 실전에 바로 적용할 수 있는 구체적인 방법론이 인상적입니다.",
+                "healing": "지친 마음에 따뜻한 위로를 건네는 책입니다. 일상의 소소한 행복을 다시 느낄 수 있게 해줍니다.",
+                "growth": "더 나은 나를 만들고 싶은 모든 분들께 추천합니다. 성장을 위한 구체적이고 실천 가능한 방법들을 제시합니다.",
+                "goals": "목표를 현실로 만드는 구체적인 실행 전략을 배울 수 있습니다. 동기부여와 함께 실천력을 높여줍니다."
+            }
+            
+            theme = book.get("theme", "growth")
+            comment = theme_comments.get(theme, theme_comments["growth"])
+            
+            return {
+                "curator_name": curator["name"],
+                "curator_specialty": curator["specialty"],
+                "curator_avatar": curator["avatar"],
+                "comment": comment,
+            }
+            
+        def generate_comments_for_books(self, books: list) -> list:
+            """여러 도서에 대한 더미 큐레이터 추천"""
+            fallback_curators = [
+                {"name": "김서연", "specialty": "문학 전문", "avatar": "김"},
+                {"name": "이준호", "specialty": "자기계발 전문", "avatar": "이"},
+                {"name": "박민지", "specialty": "인문 전문", "avatar": "박"},
+                {"name": "최지훈", "specialty": "경영·경제 전문", "avatar": "최"},
+                {"name": "정수아", "specialty": "소설 전문", "avatar": "정"},
+            ]
+            
+            theme_comments = {
+                "work": "업무 효율을 높이고 커리어를 성장시키는 실용적인 인사이트가 가득합니다. 실전에 바로 적용할 수 있는 구체적인 방법론이 인상적입니다.",
+                "healing": "지친 마음에 따뜻한 위로를 건네는 책입니다. 일상의 소소한 행복을 다시 느낄 수 있게 해줍니다.",
+                "growth": "더 나은 나를 만들고 싶은 모든 분들께 추천합니다. 성장을 위한 구체적이고 실천 가능한 방법들을 제시합니다.",
+                "goals": "목표를 현실로 만드는 구체적인 실행 전략을 배울 수 있습니다. 동기부여와 함께 실천력을 높여줍니다."
+            }
+            
+            result = []
+            for i, book in enumerate(books):
+                curator = fallback_curators[i % len(fallback_curators)]
+                theme = book.get("theme", "growth")
+                comment = theme_comments.get(theme, theme_comments["growth"])
+                
+                result.append({
+                    "book_id": book.get("id"),
+                    "curator_name": curator["name"],
+                    "curator_specialty": curator["specialty"],
+                    "curator_avatar": curator["avatar"],
+                    "comment": comment
+                })
+            
+            return result
+    
+    curator_service = DummyCuratorService()
+    print("⚠️ 더미 Curator 서비스 사용 중")
+
+# ==================== 설정 검증 ====================
+def validate_settings():
+    """필수 설정 검증"""
+    errors = []
+    
+    if not settings.DATABASE_URL:
+        errors.append("DATABASE_URL이 설정되지 않았습니다.")
+    
+    if not settings.SECRET_KEY or settings.SECRET_KEY == "your-secret-key-change-this-in-production":
+        if not settings.DEBUG:
+            errors.append("프로덕션 환경에서는 SECRET_KEY를 설정해야 합니다.")
+    
+    if errors:
+        print("\n⚠️ 설정 검증 경고:")
+        for error in errors:
+            print(f"  - {error}")
+    else:
+        print("✅ 모든 필수 설정이 올바르게 구성되었습니다.")
+
+# 설정 검증 실행
+validate_settings()
