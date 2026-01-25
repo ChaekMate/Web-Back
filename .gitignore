@@ -76,3 +76,8 @@ venv_temp/
 __pycache__/
 *.pyc
 *.pyc
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
