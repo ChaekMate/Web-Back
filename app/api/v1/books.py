@@ -101,11 +101,53 @@ def get_all_books(db: Session = Depends(get_db)):
 
 @router.get("/popular")
 def get_popular_books(
-    limit: int = Query(default=10, ge=1, le=50, description="조회할 도서 개수"),
+    limit: int = Query(default=20, ge=1, le=100, description="조회할 도서 개수"),
+    period: Optional[str] = Query(
+        None,
+        pattern="^(weekly|monthly|yearly)$",
+        description="기간 필터 (weekly, monthly, yearly) - 미지정시 전체",
+    ),
+    theme: Optional[str] = Query(None, description="테마 필터"),
     db: Session = Depends(get_db),
 ):
-    """인기 도서 조회 (순위 정보 포함)"""
-    books = BookService.get_popular_books(db, limit)
+    """인기 도서 조회 (기간별, 테마별 필터 지원)"""
+    
+    # 기본 쿼리
+    query = db.query(Book)
+    
+    # 테마 필터
+    if theme and theme != "all":
+        query = query.filter(Book.theme == theme)
+        print(f"🔍 테마 필터 적용: {theme}")
+    
+    # 기간별 필터 (출간일 기준) - period가 지정된 경우에만 적용
+    # 베스트셀러는 최근 출간된 책 중에서 인기 있는 책을 보여줌
+    if period:
+        today = datetime.now()
+        if period == "weekly":
+            # 최근 3개월 내 출간 도서 중 인기 도서
+            start_date = today - timedelta(days=90)
+            query = query.filter(Book.published_date >= start_date.date())
+            print(f"📅 기간 필터 적용: 주간 (최근 3개월 출간 도서, 시작일: {start_date.date()})")
+        elif period == "monthly":
+            # 최근 6개월 내 출간 도서 중 인기 도서
+            start_date = today - timedelta(days=180)
+            query = query.filter(Book.published_date >= start_date.date())
+            print(f"📅 기간 필터 적용: 월간 (최근 6개월 출간 도서, 시작일: {start_date.date()})")
+        elif period == "yearly":
+            # 최근 3년 내 출간 도서 중 인기 도서
+            start_date = today - timedelta(days=1095)
+            query = query.filter(Book.published_date >= start_date.date())
+            print(f"📅 기간 필터 적용: 연간 (최근 3년 출간 도서, 시작일: {start_date.date()})")
+    else:
+        print(f"📅 기간 필터 없음 - 전체 도서 조회")
+    
+    # 인기도 기준 정렬 (평점 + 클릭수)
+    query = query.order_by(Book.rating.desc(), Book.click_count.desc())
+    
+    books = query.limit(limit).all()
+    
+    print(f"📊 필터 후 도서 개수: {len(books)}")
 
     books_with_ranking = []
     for index, book in enumerate(books, start=1):
@@ -125,7 +167,11 @@ def get_popular_books(
 
         books_with_ranking.append(book_data)
 
-    return {"success": True, "data": books_with_ranking}
+    return {
+        "success": True,
+        "data": books_with_ranking,
+        "filters": {"period": period, "theme": theme},
+    }
 
 
 @router.get("/theme/{theme}")
