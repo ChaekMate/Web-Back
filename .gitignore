@@ -87,3 +87,4 @@ __pycache__/
 *.pyd
 .env
 get-pip.py
+.env
