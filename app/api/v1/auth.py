@@ -1,11 +1,15 @@
 """
-인증 API 엔드포인트
+인증 API 엔드포인트 (소셜 로그인 포함)
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from datetime import timedelta
 import re
+import httpx
+import secrets
+import urllib.parse
 
 from app.core.database import get_db
 from app.core.security import create_access_token, create_refresh_token
@@ -15,6 +19,8 @@ from app.services.auth_service import AuthService
 
 router = APIRouter()
 
+
+# ==================== 기존 엔드포인트 ====================
 
 @router.post("/register", response_model=SignupResponse, status_code=status.HTTP_201_CREATED)
 def register(
@@ -130,3 +136,352 @@ def check_email(
             "available": True,
             "message": "사용 가능한 이메일입니다."
         }
+
+
+# ==================== 소셜 로그인 ====================
+
+# Google OAuth
+@router.get("/google")
+async def google_login():
+    """
+    Google OAuth 로그인 시작
+    
+    Google 로그인 페이지로 리다이렉트할 URL을 반환합니다.
+    """
+    try:
+        google_auth_url = (
+            f"https://accounts.google.com/o/oauth2/v2/auth?"
+            f"client_id={settings.GOOGLE_CLIENT_ID}&"
+            f"redirect_uri={urllib.parse.quote(settings.GOOGLE_REDIRECT_URI)}&"
+            f"response_type=code&"
+            f"scope=openid%20email%20profile&"
+            f"access_type=offline"
+        )
+        
+        return {
+            "success": True,
+            "auth_url": google_auth_url
+        }
+    except Exception as e:
+        print(f"❌ Google 로그인 URL 생성 실패: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate Google login URL"
+        )
+
+
+@router.get("/google/callback")
+async def google_callback(code: str, db: Session = Depends(get_db)):
+    """
+    Google OAuth 콜백 처리
+    
+    Google에서 인증 후 리다이렉트되는 엔드포인트
+    """
+    try:
+        # 1. Authorization Code를 Access Token으로 교환
+        token_url = "https://oauth2.googleapis.com/token"
+        token_data = {
+            "code": code,
+            "client_id": settings.GOOGLE_CLIENT_ID,
+            "client_secret": settings.GOOGLE_CLIENT_SECRET,
+            "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+            "grant_type": "authorization_code"
+        }
+        
+        async with httpx.AsyncClient() as client:
+            token_response = await client.post(token_url, data=token_data)
+            token_response.raise_for_status()
+            token_json = token_response.json()
+        
+        # 2. Access Token으로 사용자 정보 가져오기
+        access_token = token_json["access_token"]
+        user_info_url = "https://www.googleapis.com/oauth2/v2/userinfo"
+        headers = {"Authorization": f"Bearer {access_token}"}
+        
+        async with httpx.AsyncClient() as client:
+            user_response = await client.get(user_info_url, headers=headers)
+            user_response.raise_for_status()
+            user_data = user_response.json()
+        
+        print(f"✅ Google 사용자 정보: {user_data}")
+        
+        # 3. DB에서 사용자 확인 또는 생성
+        email = user_data["email"]
+        name = user_data.get("name", email.split("@")[0])
+        
+        user = AuthService.get_or_create_oauth_user(
+            db=db,
+            email=email,
+            name=name,
+            oauth_provider="google",
+            oauth_id=user_data["id"]
+        )
+        
+        # 4. JWT 토큰 생성
+        jwt_access_token = create_access_token(data={"sub": user.email})
+        jwt_refresh_token = create_refresh_token(data={"sub": user.email})
+        
+        # 5. 프론트엔드로 리다이렉트 (토큰 포함)
+        redirect_url = (
+            f"{settings.FRONTEND_URL}/auth-callback.html?"
+            f"access_token={jwt_access_token}&"
+            f"refresh_token={jwt_refresh_token}"
+        )
+        
+        return RedirectResponse(url=redirect_url)
+        
+    except httpx.HTTPError as e:
+        print(f"❌ Google OAuth HTTP 오류: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google authentication failed"
+        )
+    except Exception as e:
+        print(f"❌ Google OAuth 처리 실패: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error during Google authentication"
+        )
+
+
+# Kakao OAuth
+@router.get("/kakao")
+async def kakao_login():
+    """
+    Kakao OAuth 로그인 시작
+    
+    Kakao 로그인 페이지로 리다이렉트할 URL을 반환합니다.
+    """
+    try:
+        kakao_auth_url = (
+            f"https://kauth.kakao.com/oauth/authorize?"
+            f"client_id={settings.KAKAO_CLIENT_ID}&"
+            f"redirect_uri={urllib.parse.quote(settings.KAKAO_REDIRECT_URI)}&"
+            f"response_type=code"
+        )
+        
+        return {
+            "success": True,
+            "auth_url": kakao_auth_url
+        }
+    except Exception as e:
+        print(f"❌ Kakao 로그인 URL 생성 실패: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate Kakao login URL"
+        )
+
+
+@router.get("/kakao/callback")
+async def kakao_callback(code: str, db: Session = Depends(get_db)):
+    """
+    Kakao OAuth 콜백 처리
+    
+    Kakao에서 인증 후 리다이렉트되는 엔드포인트
+    """
+    try:
+        # 1. Authorization Code를 Access Token으로 교환
+        token_url = "https://kauth.kakao.com/oauth/token"
+        token_data = {
+            "grant_type": "authorization_code",
+            "client_id": settings.KAKAO_CLIENT_ID,
+            "redirect_uri": settings.KAKAO_REDIRECT_URI,
+            "code": code,
+            "client_secret": settings.KAKAO_CLIENT_SECRET
+        }
+        
+        async with httpx.AsyncClient() as client:
+            token_response = await client.post(
+                token_url,
+                data=token_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"}
+            )
+            token_response.raise_for_status()
+            token_json = token_response.json()
+        
+        # 2. Access Token으로 사용자 정보 가져오기
+        access_token = token_json["access_token"]
+        user_info_url = "https://kapi.kakao.com/v2/user/me"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"
+        }
+        
+        async with httpx.AsyncClient() as client:
+            user_response = await client.get(user_info_url, headers=headers)
+            user_response.raise_for_status()
+            user_data = user_response.json()
+        
+        print(f"✅ Kakao 사용자 정보: {user_data}")
+        
+        # 3. DB에서 사용자 확인 또는 생성
+        kakao_account = user_data.get("kakao_account", {})
+        email = kakao_account.get("email")
+        
+        if not email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email not provided by Kakao"
+            )
+        
+        profile = kakao_account.get("profile", {})
+        name = profile.get("nickname", email.split("@")[0])
+        
+        user = AuthService.get_or_create_oauth_user(
+            db=db,
+            email=email,
+            name=name,
+            oauth_provider="kakao",
+            oauth_id=str(user_data["id"])
+        )
+        
+        # 4. JWT 토큰 생성
+        jwt_access_token = create_access_token(data={"sub": user.email})
+        jwt_refresh_token = create_refresh_token(data={"sub": user.email})
+        
+        # 5. 프론트엔드로 리다이렉트 (토큰 포함)
+        redirect_url = (
+            f"{settings.FRONTEND_URL}/auth-callback.html?"
+            f"access_token={jwt_access_token}&"
+            f"refresh_token={jwt_refresh_token}"
+        )
+        
+        return RedirectResponse(url=redirect_url)
+        
+    except httpx.HTTPError as e:
+        print(f"❌ Kakao OAuth HTTP 오류: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Kakao authentication failed"
+        )
+    except Exception as e:
+        print(f"❌ Kakao OAuth 처리 실패: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error during Kakao authentication"
+        )
+
+
+# Naver OAuth
+@router.get("/naver")
+async def naver_login():
+    """
+    Naver OAuth 로그인 시작
+    
+    Naver 로그인 페이지로 리다이렉트할 URL을 반환합니다.
+    """
+    try:
+        # CSRF 방지용 state 생성
+        state = secrets.token_urlsafe(16)
+        
+        naver_auth_url = (
+            f"https://nid.naver.com/oauth2.0/authorize?"
+            f"client_id={settings.NAVER_LOGIN_CLIENT_ID}&"
+            f"redirect_uri={urllib.parse.quote(settings.NAVER_LOGIN_REDIRECT_URI)}&"
+            f"response_type=code&"
+            f"state={state}"
+        )
+        
+        return {
+            "success": True,
+            "auth_url": naver_auth_url,
+            "state": state  # 클라이언트에서 검증용으로 저장
+        }
+    except Exception as e:
+        print(f"❌ Naver 로그인 URL 생성 실패: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate Naver login URL"
+        )
+
+
+@router.get("/naver/callback")
+async def naver_callback(
+    code: str,
+    state: str,
+    db: Session = Depends(get_db)
+):
+    """
+    Naver OAuth 콜백 처리
+    
+    Naver에서 인증 후 리다이렉트되는 엔드포인트
+    """
+    try:
+        # 1. Authorization Code를 Access Token으로 교환
+        token_url = "https://nid.naver.com/oauth2.0/token"
+        token_params = {
+            "grant_type": "authorization_code",
+            "client_id": settings.NAVER_LOGIN_CLIENT_ID,
+            "client_secret": settings.NAVER_LOGIN_CLIENT_SECRET,
+            "code": code,
+            "state": state
+        }
+        
+        async with httpx.AsyncClient() as client:
+            token_response = await client.get(token_url, params=token_params)
+            token_response.raise_for_status()
+            token_json = token_response.json()
+        
+        # 2. Access Token으로 사용자 정보 가져오기
+        access_token = token_json["access_token"]
+        user_info_url = "https://openapi.naver.com/v1/nid/me"
+        headers = {"Authorization": f"Bearer {access_token}"}
+        
+        async with httpx.AsyncClient() as client:
+            user_response = await client.get(user_info_url, headers=headers)
+            user_response.raise_for_status()
+            user_data = user_response.json()
+        
+        print(f"✅ Naver 사용자 정보: {user_data}")
+        
+        # 3. DB에서 사용자 확인 또는 생성
+        response = user_data.get("response", {})
+        email = response.get("email")
+        
+        if not email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email not provided by Naver"
+            )
+        
+        name = response.get("name") or response.get("nickname", email.split("@")[0])
+        
+        user = AuthService.get_or_create_oauth_user(
+            db=db,
+            email=email,
+            name=name,
+            oauth_provider="naver",
+            oauth_id=response["id"]
+        )
+        
+        # 4. JWT 토큰 생성
+        jwt_access_token = create_access_token(data={"sub": user.email})
+        jwt_refresh_token = create_refresh_token(data={"sub": user.email})
+        
+        # 5. 프론트엔드로 리다이렉트 (토큰 포함)
+        redirect_url = (
+            f"{settings.FRONTEND_URL}/auth-callback.html?"
+            f"access_token={jwt_access_token}&"
+            f"refresh_token={jwt_refresh_token}"
+        )
+        
+        return RedirectResponse(url=redirect_url)
+        
+    except httpx.HTTPError as e:
+        print(f"❌ Naver OAuth HTTP 오류: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Naver authentication failed"
+        )
+    except Exception as e:
+        print(f"❌ Naver OAuth 처리 실패: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error during Naver authentication"
+        )
