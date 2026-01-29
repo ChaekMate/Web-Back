@@ -2,10 +2,11 @@
 사용자 모델
 """
 
-from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP
+from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP, DateTime
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from app.core.database import Base
+from datetime import datetime
 
 
 class User(Base):
@@ -19,6 +20,10 @@ class User(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+    
+    # OAuth 필드 (소셜 로그인용)
+    oauth_provider = Column(String(50), nullable=True)  # "google", "kakao", "naver"
+    oauth_id = Column(String(255), nullable=True)  # OAuth 제공자의 사용자 ID
     
     # Relationship
     recommendation_histories = relationship("RecommendationHistory", back_populates="user")

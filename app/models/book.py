@@ -6,7 +6,6 @@ from sqlalchemy import Column, Integer, String, Float, Boolean, Date, Text, TIME
 from sqlalchemy.sql import func
 from app.core.database import Base
 
-
 class Book(Base):
     """도서 테이블"""
     __tablename__ = "books"
