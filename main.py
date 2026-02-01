@@ -9,9 +9,7 @@ from app.core.config import settings
 from app.core.database import init_db
 
 # 라우터 import
-from app.api.v1 import auth
-from app.api.v1 import auth, books
-from app.api.v1 import auth, books, recommendations
+from app.api.v1 import auth, books, recommendations, wishlist, analytics
 
 # FastAPI 앱 생성
 app = FastAPI(
@@ -25,7 +23,11 @@ app = FastAPI(
 # CORS 설정
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -59,6 +61,8 @@ async def health_check():
 app.include_router(auth.router, prefix=f"{settings.API_V1_PREFIX}/auth", tags=["인증"])
 app.include_router(books.router, prefix=f"{settings.API_V1_PREFIX}/books", tags=["도서"])
 app.include_router(recommendations.router, prefix=f"{settings.API_V1_PREFIX}/recommendations", tags=["AI 추천"])
+app.include_router(wishlist.router, prefix="/api/v1/wishlist", tags=["Wishlist"])
+app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["Analytics"]) 
 
 if __name__ == "__main__":
     import uvicorn

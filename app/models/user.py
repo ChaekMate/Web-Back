@@ -27,3 +27,4 @@ class User(Base):
     
     # Relationship
     recommendation_histories = relationship("RecommendationHistory", back_populates="user")
+    wishlists = relationship("Wishlist", back_populates="user", cascade="all, delete-orphan")
