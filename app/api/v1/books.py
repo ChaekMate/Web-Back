@@ -55,6 +55,8 @@ router = APIRouter()
 # 허용된 테마 목록
 ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 
+# 기본 이미지 URL
+DEFAULT_IMAGE = "https://via.placeholder.com/150x220/e0e0e0/999999?text=No+Image"
 
 def serialize_book_summary(book: Book) -> dict:
     """Book 모델을 요약 형태로 변환 (목록용)"""
@@ -64,7 +66,7 @@ def serialize_book_summary(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else "",
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": book.cover_image,
+        "cover_image": book.cover_image or DEFAULT_IMAGE,
         "price": book.price,
         "rating": book.rating,
         "theme": book.theme,
@@ -79,7 +81,7 @@ def serialize_book(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else "",
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": book.cover_image,
+        "cover_image": book.cover_image or DEFAULT_IMAGE,
         "description": book.description,
         "price": book.price,
         "rating": book.rating,
@@ -111,15 +113,15 @@ def get_popular_books(
     db: Session = Depends(get_db),
 ):
     """인기 도서 조회 (기간별, 테마별 필터 지원)"""
-    
+
     # 기본 쿼리
     query = db.query(Book)
-    
+
     # 테마 필터
     if theme and theme != "all":
         query = query.filter(Book.theme == theme)
         print(f"🔍 테마 필터 적용: {theme}")
-    
+
     # 기간별 필터 (출간일 기준) - period가 지정된 경우에만 적용
     # 베스트셀러는 최근 출간된 책 중에서 인기 있는 책을 보여줌
     if period:
@@ -128,25 +130,31 @@ def get_popular_books(
             # 최근 3개월 내 출간 도서 중 인기 도서
             start_date = today - timedelta(days=90)
             query = query.filter(Book.published_date >= start_date.date())
-            print(f"📅 기간 필터 적용: 주간 (최근 3개월 출간 도서, 시작일: {start_date.date()})")
+            print(
+                f"📅 기간 필터 적용: 주간 (최근 3개월 출간 도서, 시작일: {start_date.date()})"
+            )
         elif period == "monthly":
             # 최근 6개월 내 출간 도서 중 인기 도서
             start_date = today - timedelta(days=180)
             query = query.filter(Book.published_date >= start_date.date())
-            print(f"📅 기간 필터 적용: 월간 (최근 6개월 출간 도서, 시작일: {start_date.date()})")
+            print(
+                f"📅 기간 필터 적용: 월간 (최근 6개월 출간 도서, 시작일: {start_date.date()})"
+            )
         elif period == "yearly":
             # 최근 3년 내 출간 도서 중 인기 도서
             start_date = today - timedelta(days=1095)
             query = query.filter(Book.published_date >= start_date.date())
-            print(f"📅 기간 필터 적용: 연간 (최근 3년 출간 도서, 시작일: {start_date.date()})")
+            print(
+                f"📅 기간 필터 적용: 연간 (최근 3년 출간 도서, 시작일: {start_date.date()})"
+            )
     else:
         print(f"📅 기간 필터 없음 - 전체 도서 조회")
-    
+
     # 인기도 기준 정렬 (평점 + 클릭수)
     query = query.order_by(Book.rating.desc(), Book.click_count.desc())
-    
+
     books = query.limit(limit).all()
-    
+
     print(f"📊 필터 후 도서 개수: {len(books)}")
 
     books_with_ranking = []
@@ -511,6 +519,54 @@ def get_related_books(
     }
 
 
+@router.get("/random")
+def get_random_books(
+    limit: int = Query(default=8, ge=1, le=20, description="조회할 도서 개수"),
+    db: Session = Depends(get_db),
+):
+    """
+    랜덤 도서 조회 (위시리스트 추천용)
+
+    - **limit**: 조회할 도서 개수 (기본값: 8, 최대: 20)
+    - 매번 다른 도서를 랜덤하게 반환합니다
+    """
+    books = db.query(Book).order_by(func.random()).limit(limit).all()
+
+    return {"success": True, "books": [serialize_book_summary(book) for book in books]}
+
+
+@router.get("/{book_id}/store-link")
+def get_store_link(
+    book_id: int,
+    store: str = Query(..., pattern="^(coupang|aladin|yes24|kyobo)$"),
+    db: Session = Depends(get_db),
+):
+    """
+    특정 서점의 도서 링크 조회
+
+    - **book_id**: 도서 ID
+    - **store**: 서점 (coupang, aladin, yes24, kyobo)
+    """
+    book = db.query(Book).filter(Book.id == book_id).first()
+
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    links = {
+        "coupang": book.coupang_link,
+        "aladin": book.aladin_link,
+        "yes24": book.yes24_link,
+        "kyobo": book.kyobo_link,
+    }
+
+    store_link = links.get(store)
+
+    if not store_link:
+        raise HTTPException(status_code=404, detail=f"{store} 링크를 찾을 수 없습니다")
+
+    return {"success": True, "url": store_link, "store": store}
+
+
 @router.get("/{book_id}")
 def get_book_detail(book_id: int, db: Session = Depends(get_db)):
     """도서 상세 조회"""
@@ -601,3 +657,8 @@ async def track_affiliate_click(
         "redirect_url": platform_link,
         "message": f"{request.platform} 페이지로 이동합니다",
     }
+
+
+# ============================================
+# 위시리스트용 추가 엔드포인트 (기존 파일 끝에 추가)
+# ============================================
