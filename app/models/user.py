@@ -20,11 +20,12 @@ class User(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+    is_admin = Column(Boolean, default=False, nullable=False)
     
     # OAuth 필드 (소셜 로그인용)
     oauth_provider = Column(String(50), nullable=True)  # "google", "kakao", "naver"
     oauth_id = Column(String(255), nullable=True)  # OAuth 제공자의 사용자 ID
-    
+
     # Relationship
     recommendation_histories = relationship("RecommendationHistory", back_populates="user")
     wishlists = relationship("Wishlist", back_populates="user", cascade="all, delete-orphan")

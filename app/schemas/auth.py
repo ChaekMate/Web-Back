@@ -27,6 +27,7 @@ class UserResponse(BaseModel):
     id: int
     email: str
     name: str
+    is_admin: bool
     created_at: datetime
     
     class Config:
