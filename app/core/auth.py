@@ -82,3 +82,23 @@ def get_current_user_optional(
         return get_current_user(credentials, db)
     except HTTPException:
         return None
+    
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """
+    관리자 권한 확인
+    
+    Args:
+        current_user: 현재 로그인한 사용자
+        
+    Returns:
+        User: 관리자 사용자 객체
+        
+    Raises:
+        HTTPException: 관리자가 아닌 경우 403 에러
+    """
+    if not current_user.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="관리자 권한이 필요합니다."
+        )
+    return current_user
