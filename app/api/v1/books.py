@@ -4,7 +4,7 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, or_, desc
 from typing import List, Optional
 from pydantic import BaseModel
 from app.core.database import get_db
@@ -13,6 +13,7 @@ from app.services.book_service import BookService
 from app.schemas.compare import BookCompareRequest
 from datetime import datetime, timedelta
 from app.core.config import settings, curator_service
+from app.models.category import Category
 
 # AI curator 연동
 import sys
@@ -58,6 +59,29 @@ ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 # 기본 이미지 URL
 DEFAULT_IMAGE = "https://via.placeholder.com/150x220/e0e0e0/999999?text=No+Image"
 
+# 카테고리 텍스트(books.category) 보정용 동의어 매핑
+CATEGORY_TEXT_ALIASES = {
+    "소설": ["novel", "fiction", "문학"],
+    "문학": ["novel", "fiction", "소설", "essay"],
+    "에세이": ["essay"],
+    "자기계발": ["self-improvement", "motivation", "success"],
+    "경제": ["economics", "business", "finance", "경영", "재테크"],
+    "경영": ["business", "management", "economics", "경제"],
+    "인문": ["humanities", "philosophy", "history"],
+    "철학": ["philosophy", "humanities", "인문"],
+    "역사": ["history", "humanities", "인문"],
+    "사회": ["social", "sociology", "humanities", "사회과학"],
+    "사회과학": ["social", "sociology", "humanities", "사회"],
+    "과학": ["science", "scientific", "기술", "it"],
+    "기술": ["technology", "science", "it", "컴퓨터"],
+    "컴퓨터": ["computer", "it", "programming", "기술"],
+    "아동": ["children", "kid", "young"],
+    "어린이": ["children", "kid", "young", "아동"],
+    "만화": ["comic", "webtoon", "graphic novel"],
+    "예술": ["art", "culture", "design"],
+}
+
+
 def serialize_book_summary(book: Book) -> dict:
     """Book 모델을 요약 형태로 변환 (목록용)"""
     return {
@@ -89,6 +113,74 @@ def serialize_book(book: Book) -> dict:
         "published_date": str(book.published_date) if book.published_date else None,
         "page_count": book.page_count,
     }
+
+
+def build_search_filter(query_text: str, search_type: str = "all"):
+    """검색 타입에 맞는 WHERE 조건 생성"""
+    query_lower = query_text.lower().strip()
+    search_type = (search_type or "all").lower()
+
+    if search_type == "book":
+        return or_(
+            Book.title.ilike(f"%{query_lower}%"),
+            Book.description.ilike(f"%{query_lower}%"),
+        )
+    if search_type == "author":
+        return Book.author.ilike(f"%{query_lower}%")
+    if search_type == "publisher":
+        return Book.publisher.ilike(f"%{query_lower}%")
+
+    return or_(
+        Book.title.ilike(f"%{query_lower}%"),
+        Book.author.ilike(f"%{query_lower}%"),
+        Book.publisher.ilike(f"%{query_lower}%"),
+        Book.description.ilike(f"%{query_lower}%"),
+    )
+
+
+def get_search_type_counts(db: Session, query_text: str) -> dict:
+    """검색어 기준 타입별 결과 개수"""
+    return {
+        "all": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "all")).scalar() or 0,
+        "book": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "book")).scalar() or 0,
+        "author": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "author")).scalar() or 0,
+        "publisher": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "publisher")).scalar() or 0,
+    }
+
+
+def expand_category_keywords(category_names: List[str]) -> List[str]:
+    """카테고리명 + 동의어 확장"""
+    keywords = set()
+    for name in category_names:
+        if not name:
+            continue
+        normalized = name.strip().lower()
+        if not normalized:
+            continue
+        keywords.add(normalized)
+        for alias in CATEGORY_TEXT_ALIASES.get(name.strip(), []):
+            keywords.add(alias.lower())
+    return list(keywords)
+
+
+def build_category_match_filter(category_ids: List[int], category_names: List[str]):
+    """
+    카테고리 매칭 필터:
+    1) books.category_id (정규화된 FK)
+    2) books.category 텍스트 (레거시/미정규화 데이터)
+    """
+    conditions = []
+
+    if category_ids:
+        conditions.append(Book.category_id.in_(category_ids))
+
+    for keyword in expand_category_keywords(category_names):
+        conditions.append(Book.category.ilike(f"%{keyword}%"))
+
+    if not conditions:
+        return None
+
+    return or_(*conditions)
 
 
 @router.get("/all")
@@ -372,120 +464,288 @@ def get_new_books(
         "data": [serialize_book_summary(book) for book in books],
     }
 
+@router.get("/categories")
+async def get_categories_with_counts(
+    q: Optional[str] = Query(
+        None, description="검색어 (검색 결과별 카테고리 개수 필터링용)"
+    ),
+    search_type: str = Query(
+        "all",
+        pattern="^(all|book|author|publisher)$",
+        description="검색 타입 (all, book, author, publisher)",
+    ),
+    db: Session = Depends(get_db),
+):
+    """
+    카테고리 목록 조회 (계층 구조 + 검색 결과 개수)
+
+    - 대분류와 세부 카테고리를 계층 구조로 반환
+    - 검색어가 있으면 해당 검색어에 대한 카테고리별 도서 개수 포함
+    - 검색어가 없으면 전체 도서 개수 반환
+    """
+    try:
+        # 대분류 카테고리 조회
+        parent_categories = (
+            db.query(Category)
+            .filter(Category.parent_id == None)
+            .order_by(Category.display_order)
+            .all()
+        )
+
+        result = []
+        total_count = 0
+
+        for parent in parent_categories:
+            # 세부 카테고리 조회
+            subcategories = (
+                db.query(Category)
+                .filter(Category.parent_id == parent.id)
+                .order_by(Category.display_order)
+                .all()
+            )
+
+            subcategories_payload = []
+
+            # 부모 카테고리 직접 매핑 + 텍스트 매핑 집계
+            parent_filter = build_category_match_filter([parent.id], [parent.name])
+            parent_base = db.query(func.count(Book.id))
+            if parent_filter is not None:
+                parent_base = parent_base.filter(parent_filter)
+            if q:
+                parent_base = parent_base.filter(build_search_filter(q, search_type))
+            parent_count = parent_base.scalar() or 0
+
+            for sub in subcategories:
+                sub_filter = build_category_match_filter([sub.id], [sub.name])
+
+                # 검색어가 있으면 해당 카테고리의 검색 결과 개수 계산
+                count_query = db.query(func.count(Book.id))
+                if sub_filter is not None:
+                    count_query = count_query.filter(sub_filter)
+                if q:
+                    count_query = count_query.filter(build_search_filter(q, search_type))
+
+                count = count_query.scalar() or 0
+
+                parent_count += count
+
+                subcategories_payload.append(
+                    {"id": sub.id, "name": sub.name, "count": count}
+                )
+
+            # 대분류 전체 개수 (자신 + 모든 세부 카테고리)
+            if q:
+                # 검색어가 있을 때는 세부 카테고리 검색 결과 합계
+                category_count = parent_count
+            else:
+                # 검색어가 없을 때는 해당 대분류의 모든 도서
+                # (대분류 자체에 속한 도서는 없다고 가정, 모두 세부 카테고리에 속함)
+                category_count = parent_count
+
+            total_count += category_count
+
+            result.append(
+                {
+                    "id": parent.id,
+                    "name": parent.name,
+                    "count": category_count,
+                    "subcategories": subcategories_payload,
+                }
+            )
+
+        print(
+            f"📂 카테고리 조회 완료: 대분류 {len(result)}개, 전체 도서 {total_count}건"
+        )
+
+        if q:
+            search_type_counts = get_search_type_counts(db, q)
+        else:
+            total_books = db.query(func.count(Book.id)).scalar() or 0
+            search_type_counts = {
+                "all": total_books,
+                "book": total_books,
+                "author": total_books,
+                "publisher": total_books,
+            }
+
+        return {
+            "success": True,
+            "data": result,
+            "total": total_count,
+            "search_type_counts": search_type_counts,
+        }
+
+    except Exception as e:
+        print(f"❌ 카테고리 조회 실패: {e}")
+        import traceback
+
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail="카테고리 조회 실패")
 
 @router.get("/search")
 def search_books(
     q: str = Query(..., description="검색 키워드"),
+    category_id: Optional[List[int]] = Query(None, description="카테고리 ID (복수 선택 가능)"),
+    search_type: str = Query(
+        "all",
+        pattern="^(all|book|author|publisher)$",
+        description="검색 타입 (all, book, author, publisher)",
+    ),
     limit: int = Query(default=20, ge=1, le=100, description="조회할 도서 개수"),
     offset: int = Query(default=0, ge=0, description="건너뛸 개수"),
     db: Session = Depends(get_db),
 ):
-    """도서 검색"""
-    books, total = BookService.search_books(db, q, limit, offset)
-    return {
-        "success": True,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "data": [serialize_book_summary(book) for book in books],
-    }
-
-
-@router.get("/new-books")
-def get_new_books_filtered(
-    period: Optional[str] = Query(
-        None,
-        pattern="^(week|month|three-months)$",
-        description="기간 (week, month, three-months) - 미지정시 전체",
-    ),  # ✨ None이 기본값
-    category: Optional[str] = Query(None, description="카테고리 필터"),
-    sort: str = Query(
-        "recent",
-        pattern="^(recent|popular|review|price-low|price-high)$",
-        description="정렬 방식",
-    ),
-    page: int = Query(1, ge=1, description="페이지 번호"),
-    limit: int = Query(9, ge=1, le=100, description="페이지당 항목 수"),
-    db: Session = Depends(get_db),
-):
     """
-    도서 목록 조회 (필터링 및 정렬 지원)
-
-    - **period**: 기간 필터 (선택사항)
-        - None: 전체 도서
-        - week: 이번주 (최근 7일)
-        - month: 이번달 (최근 30일)
-        - three-months: 최근 3개월 (최근 90일)
+    도서 검색 (카테고리 필터 포함 + 가중치 기반 정확도 정렬)
+    
+    - **q**: 검색 키워드 (제목, 저자, 출판사, 설명에서 검색)
+    - **category_id**: 카테고리 필터 (복수 선택 가능)
     """
     try:
-        # ✨ 기본 쿼리 - 모든 도서
-        query = db.query(Book)
+        from sqlalchemy import case
+        
+        query_lower = q.lower().strip()
+        keywords = query_lower.split()
+        
+        # 기본 검색 쿼리
+        base_query = db.query(Book).filter(build_search_filter(q, search_type))
 
-        # ✨ period가 지정된 경우에만 기간 필터 적용
-        if period:
-            today = datetime.now()
-            if period == "week":
-                start_date = today - timedelta(days=7)
-            elif period == "month":
-                start_date = today - timedelta(days=30)
-            elif period == "three-months":
-                start_date = today - timedelta(days=90)
-            else:
-                # 잘못된 period 값
-                start_date = None
+        # 카테고리 필터 적용
+        if category_id:
+            selected_category_ids = set()
+            selected_category_names = set()
+            categories = db.query(Category).filter(Category.id.in_(category_id)).all()
 
-            if start_date:
-                query = query.filter(Book.published_date >= start_date.date())
-                print(f"📅 기간 필터 적용: {period} (시작일: {start_date.date()})")
-        else:
-            print(f"📅 기간 필터 없음 - 전체 도서 조회")
+            found_ids = {c.id for c in categories}
+            missing_ids = sorted(list(set(category_id) - found_ids))
+            if missing_ids:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"카테고리를 찾을 수 없습니다: {missing_ids}",
+                )
 
-        # 카테고리 필터
-        if category and category != "all":
-            query = query.filter(Book.category == category)
-            print(f"🔍 카테고리 필터 적용: {category}")
+            for category in categories:
+                selected_category_names.add(category.name)
+                if category.parent_id is None:
+                    selected_category_ids.add(category.id)
+                    subcategories = (
+                        db.query(Category)
+                        .filter(Category.parent_id == category.id)
+                        .all()
+                    )
+                    subcategory_ids = [
+                        sub.id
+                        for sub in subcategories
+                    ]
+                    subcategory_names = [
+                        sub.name
+                        for sub in subcategories
+                    ]
+                    selected_category_ids.update(subcategory_ids)
+                    selected_category_names.update(subcategory_names)
+                else:
+                    selected_category_ids.add(category.id)
+                    selected_category_names.add(category.name)
 
-        # 정렬
-        if sort == "recent":
-            query = query.order_by(Book.published_date.desc())
-        elif sort == "popular":
-            query = query.order_by(Book.rating.desc(), Book.click_count.desc())
-        elif sort == "review":
-            query = query.order_by(Book.rating.desc())
-        elif sort == "price-low":
-            query = query.order_by(Book.price.asc())
-        elif sort == "price-high":
-            query = query.order_by(Book.price.desc())
+            category_filter = build_category_match_filter(
+                list(selected_category_ids),
+                list(selected_category_names),
+            )
+            if category_filter is not None:
+                base_query = base_query.filter(category_filter)
+                print(
+                    f"🔍 카테고리 필터 적용: ids={len(selected_category_ids)} names={len(selected_category_names)}"
+                )
+
+        # ========== 가중치 기반 정확도 점수 ==========
+        # 제목 매칭 점수
+        title_score = case(
+            # 제목 완전 일치 (최우선)
+            (func.lower(Book.title) == query_lower, 1000),
+            # 제목이 검색어로 시작
+            (func.lower(Book.title).startswith(query_lower), 500),
+            # 제목에 검색어 포함
+            (func.lower(Book.title).contains(query_lower), 100),
+            else_=0
+        )
+        
+        # 저자 매칭 점수
+        author_score = case(
+            # 저자 완전 일치
+            (func.lower(Book.author) == query_lower, 300),
+            # 저자가 검색어로 시작
+            (func.lower(Book.author).startswith(query_lower), 150),
+            # 저자에 검색어 포함
+            (func.lower(Book.author).contains(query_lower), 50),
+            else_=0
+        )
+        
+        # 출판사 매칭 점수
+        publisher_score = case(
+            (func.lower(Book.publisher).contains(query_lower), 10),
+            else_=0
+        )
+        
+        # 설명 매칭 점수
+        description_score = case(
+            (func.lower(Book.description).contains(query_lower), 5),
+            else_=0
+        )
+        
+        # 다중 키워드 보너스
+        keyword_bonus = 0
+        if len(keywords) > 1:
+            for keyword in keywords:
+                keyword_bonus += case(
+                    (func.lower(Book.title).contains(keyword), 20),
+                    (func.lower(Book.author).contains(keyword), 10),
+                    else_=0
+                )
+        
+        # 최종 관련도 점수 = 제목 + 저자 + 출판사 + 설명 + 키워드 보너스 + (평점 * 2)
+        relevance_score = (
+            title_score + 
+            author_score + 
+            publisher_score + 
+            description_score + 
+            keyword_bonus + 
+            (Book.rating * 2)
+        )
 
         # 전체 개수
-        total = query.count()
-        print(f"📊 필터 후 전체 개수: {total}")
+        total = base_query.count()
+        
+        # 관련도 순으로 정렬하여 검색
+        books = base_query.order_by(
+            desc(relevance_score)
+        ).offset(offset).limit(limit).all()
 
-        # 페이지네이션
-        offset = (page - 1) * limit
-        books = query.offset(offset).limit(limit).all()
-
-        print(f"📚 반환된 도서 개수: {len(books)}")
+        # 디버깅 로그
+        print(f"🔍 검색어: '{q}' ({len(keywords)}개 키워드), 타입: {search_type}")
+        print(f"📊 검색 결과: {len(books)}건 / 전체 {total}건")
+        if books:
+            print(f"🥇 1순위: {books[0].title} (저자: {books[0].author})")
+            if len(books) > 1:
+                print(f"🥈 2순위: {books[1].title} (저자: {books[1].author})")
+            if len(books) > 2:
+                print(f"🥉 3순위: {books[2].title} (저자: {books[2].author})")
 
         return {
             "success": True,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "search_type": search_type,
             "data": [serialize_book_summary(book) for book in books],
-            "pagination": {
-                "total": total,
-                "page": page,
-                "limit": limit,
-                "total_pages": (total + limit - 1) // limit if total > 0 else 0,
-            },
-            "filters": {"period": period, "category": category, "sort": sort},
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"❌ 에러: {e}")
+        print(f"❌ 검색 실패: {e}")
         import traceback
-
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
-
+        raise HTTPException(status_code=500, detail="검색 실패")
 
 @router.get("/{book_id}/related")
 def get_related_books(
@@ -657,8 +917,3 @@ async def track_affiliate_click(
         "redirect_url": platform_link,
         "message": f"{request.platform} 페이지로 이동합니다",
     }
-
-
-# ============================================
-# 위시리스트용 추가 엔드포인트 (기존 파일 끝에 추가)
-# ============================================

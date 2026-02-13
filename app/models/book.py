@@ -2,9 +2,11 @@
 도서 모델
 """
 
-from sqlalchemy import Column, Integer, String, Float, Boolean, Date, Text, TIMESTAMP
+from sqlalchemy import Column, Integer, String, Float, Boolean, Date, Text, TIMESTAMP, ForeignKey
+from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.core.database import Base
+
 
 class Book(Base):
     """도서 테이블"""
@@ -21,7 +23,7 @@ class Book(Base):
     rating = Column(Float, default=0.0)
     review_count = Column(Integer, default=0)
     theme = Column(String(50), index=True)
-    category = Column(String(100))
+    category = Column(String(100))  # 기존 텍스트 카테고리 (하위 호환용)
     keywords = Column(String(500))
     is_popular = Column(Boolean, default=False, index=True)
     is_curator_pick = Column(Boolean, default=False, index=True)
@@ -29,11 +31,23 @@ class Book(Base):
     page_count = Column(Integer)
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
-    age_group = Column(String, nullable=True)  
-    coupang_link = Column(String, nullable=True)     
-    aladin_link = Column(String, nullable=True)      
-    kyobo_link = Column(String, nullable=True)      
-    yes24_link = Column(String, nullable=True)      
-    # 추가 수익 추적
-    click_count = Column(Integer, default=0)          # 클릭 수
-    purchase_count = Column(Integer, default=0)       # 구매 전환 수 (쿠팡 API로 확인 가능)
+    age_group = Column(String, nullable=True)
+    
+    # 제휴 링크
+    coupang_link = Column(String, nullable=True)
+    aladin_link = Column(String, nullable=True)
+    kyobo_link = Column(String, nullable=True)
+    yes24_link = Column(String, nullable=True)
+    
+    # 수익 추적
+    click_count = Column(Integer, default=0)
+    purchase_count = Column(Integer, default=0)
+    
+    # ✨ 카테고리 관계 (새로 추가)
+    category_id = Column(Integer, ForeignKey("categories.id"), nullable=True, index=True)
+    
+    # Relationships
+    category_rel = relationship("Category", back_populates="books")
+    
+    def __repr__(self):
+        return f"<Book(id={self.id}, title='{self.title}', author='{self.author}')>"
