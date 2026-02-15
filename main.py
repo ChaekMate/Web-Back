@@ -3,14 +3,17 @@ ChaekMate Backend API
 FastAPI 애플리케이션 메인 엔트리포인트
 """
 
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
 from app.core.database import init_db
 from app.api.v1 import inquiry, notice
 
 # 라우터 import
-from app.api.v1 import auth, books, recommendations, wishlist, analytics
+from app.api.v1 import auth, books, recommendations, wishlist, analytics, mypage
 
 # FastAPI 앱 생성
 app = FastAPI(
@@ -28,11 +31,16 @@ app.add_middleware(
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",
+        "http://127.0.0.1:5173",
     ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+static_dir = Path(__file__).resolve().parent / "static"
+static_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
 
 @app.on_event("startup")
@@ -64,6 +72,7 @@ app.include_router(books.router, prefix=f"{settings.API_V1_PREFIX}/books", tags=
 app.include_router(recommendations.router, prefix=f"{settings.API_V1_PREFIX}/recommendations", tags=["AI 추천"])
 app.include_router(wishlist.router, prefix="/api/v1/wishlist", tags=["Wishlist"])
 app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["Analytics"]) 
+app.include_router(mypage.router, prefix="/api/v1/mypage", tags=["MyPage"])
 app.include_router(inquiry.router)
 app.include_router(notice.router)
 
