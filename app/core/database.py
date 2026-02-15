@@ -45,8 +45,17 @@ def init_db():
     데이터베이스 테이블 생성
     """
     # 모든 모델 import (테이블 생성을 위해)
-    from app.models.user import User
-    from app.models.book import Book
-    
+    from app.models import (  # noqa: F401
+        Book,
+        Category,
+        Inquiry,
+        MyPageSetting,
+        MyPageProfile,
+        Notice,
+        RecommendationHistory,
+        User,
+        Wishlist,
+    )
+
     # 테이블 생성
     Base.metadata.create_all(bind=engine)

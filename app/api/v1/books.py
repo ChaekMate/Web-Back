@@ -464,6 +464,73 @@ def get_new_books(
         "data": [serialize_book_summary(book) for book in books],
     }
 
+
+@router.get("/new-books")
+def get_new_books_compat(
+    sort: str = Query(
+        "recent", pattern="^(recent|popular|review|price-low|price-high)$"
+    ),
+    page: int = Query(default=1, ge=1, description="페이지 번호"),
+    limit: int = Query(default=9, ge=1, le=100, description="페이지당 도서 개수"),
+    period: Optional[str] = Query(
+        None, description="기간 필터 (week, month, three-months)"
+    ),
+    category: Optional[str] = Query(None, description="카테고리 필터"),
+    db: Session = Depends(get_db),
+):
+    """
+    신간 페이지 호환 엔드포인트
+    프론트(new-books.ts)에서 사용 중인 쿼리 포맷을 지원한다.
+    """
+    query = db.query(Book)
+
+    if period:
+        today = datetime.now().date()
+        if period == "week":
+            start_date = today - timedelta(days=7)
+            query = query.filter(Book.published_date >= start_date)
+        elif period == "month":
+            start_date = today - timedelta(days=30)
+            query = query.filter(Book.published_date >= start_date)
+        elif period == "three-months":
+            start_date = today - timedelta(days=90)
+            query = query.filter(Book.published_date >= start_date)
+
+    if category and category != "all":
+        query = query.filter(
+            or_(
+                Book.theme == category,
+                Book.category.ilike(f"%{category}%"),
+            )
+        )
+
+    if sort == "recent":
+        query = query.order_by(Book.published_date.desc())
+    elif sort == "popular":
+        query = query.order_by(Book.click_count.desc(), Book.rating.desc())
+    elif sort == "review":
+        query = query.order_by(Book.rating.desc())
+    elif sort == "price-low":
+        query = query.order_by(Book.price.asc())
+    elif sort == "price-high":
+        query = query.order_by(Book.price.desc())
+
+    total = query.count()
+    total_pages = (total + limit - 1) // limit if total else 0
+    offset = (page - 1) * limit
+    books = query.offset(offset).limit(limit).all()
+
+    return {
+        "success": True,
+        "data": [serialize_book_summary(book) for book in books],
+        "pagination": {
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+        },
+    }
+
 @router.get("/categories")
 async def get_categories_with_counts(
     q: Optional[str] = Query(
