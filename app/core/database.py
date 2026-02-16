@@ -53,7 +53,11 @@ def init_db():
         MyPageProfile,
         Notice,
         RecommendationHistory,
+        SentenceComment,
+        SentencePost,
+        SentencePostImage,
         User,
+        UserFollow,
         Wishlist,
     )
 

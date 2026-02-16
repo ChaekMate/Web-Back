@@ -62,7 +62,11 @@ def register(request: SignupRequest, db: Session = Depends(get_db)):
         success=True,
         message="User created successfully",
         user=UserResponse(
-            id=user.id, email=user.email, name=user.name, created_at=user.created_at
+            id=user.id,
+            email=user.email,
+            name=user.name,
+            is_admin=user.is_admin,
+            created_at=user.created_at,
         ),
         access_token=access_token,
         refresh_token=refresh_token,

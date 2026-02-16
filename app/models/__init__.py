@@ -7,6 +7,10 @@ from app.models.wishlist import Wishlist
 from app.models.category import Category
 from app.models.mypage_setting import MyPageSetting
 from app.models.mypage_profile import MyPageProfile
+from app.models.sentence_post import SentencePost
+from app.models.sentence_comment import SentenceComment
+from app.models.sentence_post_image import SentencePostImage
+from app.models.user_follow import UserFollow
 
 __all__ = [
     "User",
@@ -18,4 +22,8 @@ __all__ = [
     "Category",
     "MyPageSetting",
     "MyPageProfile",
+    "SentencePost",
+    "SentenceComment",
+    "SentencePostImage",
+    "UserFollow",
 ]
