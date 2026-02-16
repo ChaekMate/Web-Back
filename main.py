@@ -13,7 +13,7 @@ from app.core.database import init_db
 from app.api.v1 import inquiry, notice
 
 # 라우터 import
-from app.api.v1 import auth, books, recommendations, wishlist, analytics, mypage
+from app.api.v1 import auth, books, recommendations, wishlist, analytics, mypage, sentences
 
 # FastAPI 앱 생성
 app = FastAPI(
@@ -73,6 +73,7 @@ app.include_router(recommendations.router, prefix=f"{settings.API_V1_PREFIX}/rec
 app.include_router(wishlist.router, prefix="/api/v1/wishlist", tags=["Wishlist"])
 app.include_router(analytics.router, prefix="/api/v1/analytics", tags=["Analytics"]) 
 app.include_router(mypage.router, prefix="/api/v1/mypage", tags=["MyPage"])
+app.include_router(sentences.router, prefix="/api/v1/sentences", tags=["Sentence SNS"])
 app.include_router(inquiry.router)
 app.include_router(notice.router)
 
