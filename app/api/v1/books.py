@@ -11,7 +11,8 @@ from app.core.database import get_db
 from app.models.book import Book
 from app.services.book_service import BookService
 from app.schemas.compare import BookCompareRequest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
+import re
 from app.core.config import settings, curator_service
 from app.models.category import Category
 
@@ -136,6 +137,131 @@ def build_search_filter(query_text: str, search_type: str = "all"):
         Book.publisher.ilike(f"%{query_lower}%"),
         Book.description.ilike(f"%{query_lower}%"),
     )
+
+
+def extract_sentence_quote(description: Optional[str], title: Optional[str]) -> str:
+    """설명 텍스트에서 문장 SNS용 짧은 문장 추출"""
+    if description:
+        cleaned = re.sub(r"\s+", " ", description).strip()
+        candidates = re.split(r"(?<=[\.\!\?。！？])\s+", cleaned)
+        for candidate in candidates:
+            sentence = candidate.strip().strip('"').strip("'")
+            if len(sentence) >= 18:
+                return sentence[:140] + ("..." if len(sentence) > 140 else "")
+        if cleaned:
+            return cleaned[:140] + ("..." if len(cleaned) > 140 else "")
+    return f"{title or '도서'}에서 찾은 인상 깊은 문장"
+
+
+def build_sentence_author_handle(author: Optional[str]) -> str:
+    base = (author or "reader").split(",")[0].strip()
+    base = re.sub(r"\s+", "_", base)
+    base = re.sub(r"[^0-9a-zA-Z가-힣_]", "", base)
+    return f"@{base.lower() or 'reader'}"
+
+
+def to_relative_date_text(published_date: Optional[date], fallback_days: int = 0) -> str:
+    if not published_date:
+        return f"{fallback_days + 1}일 전"
+    now = datetime.now().date()
+    days = max(0, (now - published_date).days)
+    if days == 0:
+        return "오늘"
+    if days < 30:
+        return f"{days}일 전"
+    months = days // 30
+    if months < 12:
+        return f"{months}개월 전"
+    years = months // 12
+    return f"{years}년 전"
+
+
+@router.get("/sentence-feed")
+def get_sentence_feed(
+    sort: str = Query("latest", pattern="^(latest|popular|saved)$", description="정렬 (latest/popular/saved)"),
+    tag: Optional[str] = Query(None, description="태그 필터"),
+    limit: int = Query(12, ge=1, le=50, description="조회 개수"),
+    offset: int = Query(0, ge=0, description="오프셋"),
+    db: Session = Depends(get_db),
+):
+    """문장 SNS 피드 데이터 (도서 실데이터 기반)"""
+    query = db.query(Book).filter(Book.description.isnot(None)).filter(func.length(Book.description) > 0)
+
+    tag_value = (tag or "").strip().lstrip("#")
+    if tag_value:
+        like_tag = f"%{tag_value.lower()}%"
+        query = query.filter(
+            or_(
+                func.lower(Book.theme).like(like_tag),
+                func.lower(Book.category).like(like_tag),
+                func.lower(Book.keywords).like(like_tag),
+                func.lower(Book.title).like(like_tag),
+                func.lower(Book.author).like(like_tag),
+                func.lower(Book.description).like(like_tag),
+            )
+        )
+
+    if sort == "latest":
+        query = query.order_by(Book.updated_at.desc(), Book.id.desc())
+    elif sort == "popular":
+        query = query.order_by((Book.click_count + Book.review_count).desc(), Book.rating.desc(), Book.id.desc())
+    else:
+        query = query.order_by(Book.review_count.desc(), Book.click_count.desc(), Book.id.desc())
+
+    total = query.count()
+    books = query.offset(offset).limit(limit).all()
+
+    items = []
+    tag_counter = {}
+    for index, book in enumerate(books):
+        quote = extract_sentence_quote(book.description, book.title)
+        likes = int((book.review_count or 0) + (book.click_count or 0) // 5)
+        comments = int((book.review_count or 0) * 0.35 + (book.purchase_count or 0))
+        bookmarks = int((book.click_count or 0) // 4 + (book.review_count or 0))
+        theme_label = (book.theme or "").strip() or "에세이"
+
+        hashtag = f"#{theme_label}"
+        tag_counter[hashtag] = tag_counter.get(hashtag, 0) + 1
+
+        items.append(
+            {
+                "id": book.id,
+                "quote": quote,
+                "date_text": to_relative_date_text(book.published_date, index),
+                "book": {
+                    "id": book.id,
+                    "title": book.title,
+                    "author": book.author.replace("^", ", ") if book.author else "",
+                    "cover_image": book.cover_image or DEFAULT_IMAGE,
+                },
+                "author": {
+                    "name": build_sentence_author_handle(book.author),
+                    "avatar": "/src/images/default-profile.svg",
+                },
+                "stats": {
+                    "likes": likes,
+                    "comments": comments,
+                    "bookmarks": bookmarks,
+                },
+                "tags": [hashtag],
+            }
+        )
+
+    trending_tags = [tag_name for tag_name, _ in sorted(tag_counter.items(), key=lambda x: x[1], reverse=True)[:8]]
+
+    feature = items[0] if items else None
+
+    return {
+        "success": True,
+        "data": {
+            "feature": feature,
+            "items": items,
+            "trending_tags": trending_tags,
+            "total": total,
+            "sort": sort,
+            "tag": f"#{tag_value}" if tag_value else None,
+        },
+    }
 
 
 def get_search_type_counts(db: Session, query_text: str) -> dict:
