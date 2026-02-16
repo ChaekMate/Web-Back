@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.models.user import User
 
 # HTTP Bearer 토큰 스키마
-security = HTTPBearer()
+security = HTTPBearer(auto_error=False)
 
 
 def get_current_user(
@@ -31,6 +31,9 @@ def get_current_user(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+    if credentials is None:
+        raise credentials_exception
     
     try:
         # JWT 토큰에서 Bearer 제거
