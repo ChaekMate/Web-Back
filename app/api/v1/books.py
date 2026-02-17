@@ -59,6 +59,7 @@ ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 
 # 기본 이미지 URL
 DEFAULT_IMAGE = "https://via.placeholder.com/150x220/e0e0e0/999999?text=No+Image"
+UNKNOWN_AUTHOR = "저자 미상"
 
 # 카테고리 텍스트(books.category) 보정용 동의어 매핑
 CATEGORY_TEXT_ALIASES = {
@@ -88,7 +89,7 @@ def serialize_book_summary(book: Book) -> dict:
     return {
         "id": book.id,
         "title": book.title,
-        "author": book.author.replace("^", ", ") if book.author else "",
+        "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
         "cover_image": book.cover_image or DEFAULT_IMAGE,
@@ -103,7 +104,7 @@ def serialize_book(book: Book) -> dict:
     return {
         "id": book.id,
         "title": book.title,
-        "author": book.author.replace("^", ", ") if book.author else "",
+        "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
         "cover_image": book.cover_image or DEFAULT_IMAGE,
@@ -231,7 +232,7 @@ def get_sentence_feed(
                 "book": {
                     "id": book.id,
                     "title": book.title,
-                    "author": book.author.replace("^", ", ") if book.author else "",
+                    "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
                     "cover_image": book.cover_image or DEFAULT_IMAGE,
                 },
                 "author": {
@@ -491,7 +492,7 @@ async def get_curator_picks(
             {
                 "id": book.id,
                 "title": book.title,
-                "author": book.author.replace("^", ", ") if book.author else "",
+                "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
                 "publisher": book.publisher,
                 "price": book.price,
                 "cover_image": book.cover_image,
@@ -602,6 +603,7 @@ def get_new_books_compat(
         None, description="기간 필터 (week, month, three-months)"
     ),
     category: Optional[str] = Query(None, description="카테고리 필터"),
+    q: Optional[str] = Query(None, description="카테고리 내 검색어"),
     db: Session = Depends(get_db),
 ):
     """
@@ -629,6 +631,11 @@ def get_new_books_compat(
                 Book.category.ilike(f"%{category}%"),
             )
         )
+
+    if q:
+        keyword = q.strip()
+        if keyword:
+            query = query.filter(build_search_filter(keyword, "all"))
 
     if sort == "recent":
         query = query.order_by(Book.published_date.desc())
