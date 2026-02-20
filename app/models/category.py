@@ -5,7 +5,7 @@
 from sqlalchemy import Column, Integer, String, ForeignKey, TIMESTAMP
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
-from app.core.database import Base  # ✅ 수정: app.db.base_class → app.core.database
+from app.core.database import Base
 
 
 class Category(Base):
