@@ -5,7 +5,7 @@ from datetime import date, datetime
 
 class BookBase(BaseModel):
     """도서 기본 정보"""
-    id: int  # ✅ str → int로 수정 (모델과 일치)
+    id: int
     title: str
     author: str
     publisher: Optional[str] = None
