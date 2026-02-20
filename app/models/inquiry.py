@@ -50,8 +50,8 @@ class Inquiry(Base):
     )
     
     # 답변 내용 (✅ 수정)
-    admin_reply = Column(Text, nullable=True)  # answer → admin_reply
-    replied_at = Column(DateTime, nullable=True)  # answered_at → replied_at
+    admin_reply = Column(Text, nullable=True)
+    replied_at = Column(DateTime, nullable=True)
     
     # 타임스탬프
     created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
