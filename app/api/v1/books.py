@@ -967,7 +967,7 @@ def get_related_books(
         db.query(Book)
         .filter(Book.theme == current_book.theme)
         .filter(Book.id != book_id)
-        .order_by(func.random())  # ✨ db.func.random() → func.random()
+        .order_by(func.random())
         .limit(limit)
         .all()
     )

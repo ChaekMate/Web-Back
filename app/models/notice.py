@@ -13,11 +13,11 @@ from app.core.database import Base
 
 class NoticeType(str, enum.Enum):
     """공지사항 유형"""
-    IMPORTANT = "important"      # important → IMPORTANT
-    NOTICE = "notice"            # notice → NOTICE
-    UPDATE = "update"            # update → UPDATE
-    EVENT = "event"              # event → EVENT
-    MAINTENANCE = "maintenance"  # maintenance → MAINTENANCE
+    IMPORTANT = "important"
+    NOTICE = "notice"
+    UPDATE = "update"
+    EVENT = "event"
+    MAINTENANCE = "maintenance"
 
 
 class Notice(Base):
@@ -30,7 +30,7 @@ class Notice(Base):
     author_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     
     # 공지사항 내용
-    type = Column(SQLEnum(NoticeType), default=NoticeType.NOTICE, nullable=False)  # .notice → .NOTICE
+    type = Column(SQLEnum(NoticeType), default=NoticeType.NOTICE, nullable=False)
     title = Column(String(200), nullable=False)
     content = Column(Text, nullable=False)
     
