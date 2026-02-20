@@ -35,7 +35,7 @@ class InquiryCreate(BaseModel):
 # 답변 작성 (관리자)
 class InquiryAnswer(BaseModel):
     """관리자 답변 요청"""
-    admin_reply: str = Field(..., min_length=1)  # ✅ answer → admin_reply
+    admin_reply: str = Field(..., min_length=1)
 
 
 # 문의 응답
@@ -47,8 +47,8 @@ class InquiryResponse(BaseModel):
     title: str
     content: str
     status: InquiryStatus
-    admin_reply: Optional[str] = None  # ✅ answer → admin_reply
-    replied_at: Optional[datetime] = None  # ✅ answered_at → replied_at
+    admin_reply: Optional[str] = None
+    replied_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
