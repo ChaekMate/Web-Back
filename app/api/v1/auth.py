@@ -5,11 +5,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
-from datetime import timedelta
+from datetime import datetime, timedelta
 import re
 import httpx
 import secrets
 import urllib.parse
+from jose import jwt, JWTError
+from pydantic import BaseModel, EmailStr
 
 from app.core.database import get_db
 from app.core.security import create_access_token, create_refresh_token
@@ -26,6 +28,51 @@ from app.core.auth import get_current_user
 from app.models.user import User
 
 router = APIRouter()
+SOCIAL_COMPLETE_TOKEN_EXPIRE_MINUTES = 10
+
+
+class SocialCompleteRequest(BaseModel):
+    pending_token: str
+    email: EmailStr
+
+
+def create_social_complete_token(oauth_provider: str, oauth_id: str, name: str) -> str:
+    now = datetime.utcnow()
+    payload = {
+        "type": "social_complete",
+        "provider": oauth_provider,
+        "oauth_id": oauth_id,
+        "name": name,
+        "iat": int(now.timestamp()),
+        "exp": now + timedelta(minutes=SOCIAL_COMPLETE_TOKEN_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
+def decode_social_complete_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired social completion token",
+        )
+
+    if payload.get("type") != "social_complete":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid social completion token type",
+        )
+
+    provider = payload.get("provider")
+    oauth_id = payload.get("oauth_id")
+    if not provider or not oauth_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid social completion token payload",
+        )
+
+    return payload
 
 
 # ==================== 기존 엔드포인트 ====================
@@ -261,6 +308,8 @@ async def google_callback(code: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Google authentication failed",
         )
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Google OAuth 처리 실패: {e}", file=sys.stderr)
         import traceback
@@ -298,13 +347,36 @@ async def kakao_login():
 
 
 @router.get("/kakao/callback")
-async def kakao_callback(code: str, db: Session = Depends(get_db)):
+async def kakao_callback(
+    code: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+    error_description: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
     """
     Kakao OAuth 콜백 처리
 
     Kakao에서 인증 후 리다이렉트되는 엔드포인트
     """
     try:
+        if error:
+            print(f"❌ Kakao OAuth 승인 실패: {error} ({error_description})")
+            query = {"error": error}
+            if error_description:
+                query["error_description"] = error_description
+            redirect_url = (
+                f"{settings.FRONTEND_URL}/auth-callback.html?"
+                f"{urllib.parse.urlencode(query)}"
+            )
+            return RedirectResponse(url=redirect_url)
+
+        if not code:
+            redirect_url = (
+                f"{settings.FRONTEND_URL}/auth-callback.html?"
+                f"{urllib.parse.urlencode({'error': 'missing_code'})}"
+            )
+            return RedirectResponse(url=redirect_url)
+
         # 1. Authorization Code를 Access Token으로 교환
         token_url = "https://kauth.kakao.com/oauth/token"
         token_data = {
@@ -340,13 +412,51 @@ async def kakao_callback(code: str, db: Session = Depends(get_db)):
         print(f"✅ Kakao 사용자 정보: {user_data}")
 
         # 3. DB에서 사용자 확인 또는 생성
+        kakao_oauth_id = str(user_data.get("id") or "").strip()
+        if not kakao_oauth_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Kakao user id not provided",
+            )
+
         kakao_account = user_data.get("kakao_account", {})
         email = kakao_account.get("email")
 
         if not email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email not provided by Kakao",
+            # 이메일이 없는 계정이어도 기존 OAuth 매핑 사용자는 추가 입력 없이 바로 로그인 처리
+            existing_oauth_user = (
+                db.query(User)
+                .filter(
+                    User.oauth_provider == "kakao",
+                    User.oauth_id == kakao_oauth_id,
+                )
+                .first()
+            )
+
+            if existing_oauth_user:
+                jwt_access_token = create_access_token(data={"sub": existing_oauth_user.email})
+                jwt_refresh_token = create_refresh_token(data={"sub": existing_oauth_user.email})
+                redirect_url = (
+                    f"{settings.FRONTEND_URL}/auth-callback.html?"
+                    f"access_token={jwt_access_token}&"
+                    f"refresh_token={jwt_refresh_token}"
+                )
+                return RedirectResponse(url=redirect_url)
+
+            profile = kakao_account.get("profile", {})
+            fallback_name = profile.get("nickname") or f"kakao_user_{kakao_oauth_id}"
+            pending_token = create_social_complete_token(
+                oauth_provider="kakao",
+                oauth_id=kakao_oauth_id,
+                name=fallback_name,
+            )
+            # 카카오에서 이메일 동의를 받지 못한 경우 이메일 입력 추가 단계로 이동
+            redirect_url = (
+                f"{settings.FRONTEND_URL}/social-complete.html?"
+                f"provider=kakao&pending_token={urllib.parse.quote(pending_token)}"
+            )
+            return RedirectResponse(
+                url=redirect_url
             )
 
         profile = kakao_account.get("profile", {})
@@ -357,7 +467,7 @@ async def kakao_callback(code: str, db: Session = Depends(get_db)):
             email=email,
             name=name,
             oauth_provider="kakao",
-            oauth_id=str(user_data["id"]),
+            oauth_id=kakao_oauth_id,
         )
 
         # 4. JWT 토큰 생성
@@ -379,6 +489,8 @@ async def kakao_callback(code: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Kakao authentication failed",
         )
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Kakao OAuth 처리 실패: {e}")
         import traceback
@@ -388,6 +500,64 @@ async def kakao_callback(code: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal server error during Kakao authentication",
         )
+
+
+@router.post("/social/complete", response_model=TokenResponse)
+def complete_social_signup(request: SocialCompleteRequest, db: Session = Depends(get_db)):
+    """
+    소셜 로그인 추가 단계(이메일 입력) 완료
+
+    이메일 미제공 소셜 계정에 대해 이메일을 입력받아 계정을 생성합니다.
+    """
+    payload = decode_social_complete_token(request.pending_token)
+    oauth_provider = str(payload.get("provider"))
+    oauth_id = str(payload.get("oauth_id"))
+    name = str(payload.get("name") or f"{oauth_provider}_user")
+    email = request.email.lower()
+
+    existing_by_oauth = (
+        db.query(User)
+        .filter(
+            User.oauth_provider == oauth_provider,
+            User.oauth_id == oauth_id,
+        )
+        .first()
+    )
+    if existing_by_oauth:
+        access_token = create_access_token(data={"sub": existing_by_oauth.email})
+        refresh_token = create_refresh_token(data={"sub": existing_by_oauth.email})
+        return TokenResponse(
+            success=True,
+            access_token=access_token,
+            refresh_token=refresh_token,
+            token_type="bearer",
+        )
+
+    # 이메일 인증을 추후 도입할 예정이므로, 현재는 기존 이메일과의 병합을 허용하지 않음
+    # (검증되지 않은 이메일로 기존 계정을 탈취하는 위험 방지)
+    existing_by_email = AuthService.get_user_by_email(db, email)
+    if existing_by_email:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="이미 사용 중인 이메일입니다. 다른 이메일을 입력해주세요.",
+        )
+
+    user = AuthService.get_or_create_oauth_user(
+        db=db,
+        email=email,
+        name=name,
+        oauth_provider=oauth_provider,
+        oauth_id=oauth_id,
+    )
+
+    access_token = create_access_token(data={"sub": user.email})
+    refresh_token = create_refresh_token(data={"sub": user.email})
+    return TokenResponse(
+        success=True,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+    )
 
 
 # Naver OAuth
@@ -503,6 +673,8 @@ async def naver_callback(code: str, state: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Naver authentication failed",
         )
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Naver OAuth 처리 실패: {e}")
         import traceback
