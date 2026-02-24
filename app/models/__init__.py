@@ -11,6 +11,8 @@ from app.models.sentence_post import SentencePost
 from app.models.sentence_comment import SentenceComment
 from app.models.sentence_post_image import SentencePostImage
 from app.models.user_follow import UserFollow
+from app.models.book_review import BookReview
+from app.models.book_review_helpful_vote import BookReviewHelpfulVote
 
 __all__ = [
     "User",
@@ -26,4 +28,6 @@ __all__ = [
     "SentenceComment",
     "SentencePostImage",
     "UserFollow",
+    "BookReview",
+    "BookReviewHelpfulVote",
 ]
