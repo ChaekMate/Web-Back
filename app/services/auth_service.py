@@ -114,6 +114,19 @@ class AuthService:
         Returns:
             User: 사용자 객체
         """
+        # 0. OAuth provider + oauth_id 기준으로 기존 사용자 확인 (우선)
+        oauth_user = (
+            db.query(User)
+            .filter(
+                User.oauth_provider == oauth_provider,
+                User.oauth_id == oauth_id,
+            )
+            .first()
+        )
+        if oauth_user:
+            print(f"✅ 기존 OAuth 사용자 로그인: {oauth_provider}/{oauth_id}")
+            return oauth_user
+
         # 1. 이메일로 기존 사용자 확인
         user = db.query(User).filter(User.email == email.lower()).first()
         
