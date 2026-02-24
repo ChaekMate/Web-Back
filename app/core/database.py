@@ -56,6 +56,8 @@ def init_db():
         SentenceComment,
         SentencePost,
         SentencePostImage,
+        BookReview,
+        BookReviewHelpfulVote,
         User,
         UserFollow,
         Wishlist,
