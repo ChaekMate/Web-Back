@@ -19,6 +19,7 @@ from app.models.category import Category
 from app.models.sentence_comment import SentenceComment
 from app.models.sentence_post_image import SentencePostImage
 from app.models.sentence_post import SentencePost
+from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
 
@@ -425,6 +426,14 @@ def update_sentence_like(
         raise HTTPException(status_code=404, detail="Sentence post not found")
 
     post.like_count = max(0, (post.like_count or 0) + request.delta)
+    if request.delta > 0:
+        db.add(
+            SentenceUserAction(
+                user_id=current_user.id,
+                post_id=post.id,
+                action_type="like",
+            )
+        )
     db.commit()
     db.refresh(post)
     return {"success": True, "data": {"likes": post.like_count}}
@@ -442,6 +451,14 @@ def update_sentence_bookmark(
         raise HTTPException(status_code=404, detail="Sentence post not found")
 
     post.bookmark_count = max(0, (post.bookmark_count or 0) + request.delta)
+    if request.delta > 0:
+        db.add(
+            SentenceUserAction(
+                user_id=current_user.id,
+                post_id=post.id,
+                action_type="bookmark",
+            )
+        )
     db.commit()
     db.refresh(post)
     return {"success": True, "data": {"bookmarks": post.bookmark_count}}

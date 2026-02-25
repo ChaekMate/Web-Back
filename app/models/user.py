@@ -35,3 +35,6 @@ class User(Base):
     mypage_profile = relationship(
         "MyPageProfile", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
+    taste_profile = relationship(
+        "UserTasteProfile", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )

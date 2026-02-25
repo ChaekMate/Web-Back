@@ -10,9 +10,11 @@ from app.models.mypage_profile import MyPageProfile
 from app.models.sentence_post import SentencePost
 from app.models.sentence_comment import SentenceComment
 from app.models.sentence_post_image import SentencePostImage
+from app.models.sentence_user_action import SentenceUserAction
 from app.models.user_follow import UserFollow
 from app.models.book_review import BookReview
 from app.models.book_review_helpful_vote import BookReviewHelpfulVote
+from app.models.user_taste_profile import UserTasteProfile
 
 __all__ = [
     "User",
@@ -27,7 +29,9 @@ __all__ = [
     "SentencePost",
     "SentenceComment",
     "SentencePostImage",
+    "SentenceUserAction",
     "UserFollow",
     "BookReview",
     "BookReviewHelpfulVote",
+    "UserTasteProfile",
 ]

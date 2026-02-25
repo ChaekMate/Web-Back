@@ -13,7 +13,11 @@ from app.models.book import Book
 from app.models.mypage_profile import MyPageProfile
 from app.models.mypage_setting import MyPageSetting
 from app.models.recommendation_history import RecommendationHistory
+from app.models.sentence_comment import SentenceComment
+from app.models.sentence_post import SentencePost
+from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
+from app.models.user_follow import UserFollow
 from app.models.wishlist import Wishlist
 
 router = APIRouter()
@@ -125,6 +129,110 @@ def build_review_items(db: Session, history_rows: List[RecommendationHistory]) -
     return review_items
 
 
+def shorten_text(text: str | None, limit: int = 80) -> str:
+    value = (text or "").strip()
+    if not value:
+        return ""
+    if len(value) <= limit:
+        return value
+    return f"{value[:limit - 1]}…"
+
+
+def build_sns_activity_records(db: Session, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+    posts = (
+        db.query(SentencePost)
+        .filter(SentencePost.user_id == user_id)
+        .order_by(SentencePost.created_at.desc(), SentencePost.id.desc())
+        .limit(40)
+        .all()
+    )
+    comments = (
+        db.query(SentenceComment)
+        .filter(SentenceComment.user_id == user_id)
+        .order_by(SentenceComment.created_at.desc(), SentenceComment.id.desc())
+        .limit(40)
+        .all()
+    )
+    actions = (
+        db.query(SentenceUserAction)
+        .filter(SentenceUserAction.user_id == user_id)
+        .filter(SentenceUserAction.action_type.in_(["like", "bookmark"]))
+        .order_by(SentenceUserAction.created_at.desc(), SentenceUserAction.id.desc())
+        .limit(80)
+        .all()
+    )
+
+    timeline: List[tuple] = []
+
+    for post in posts:
+        created_at = post.created_at
+        if not created_at:
+            continue
+        book_title = post.book.title if post.book else "문장 SNS"
+        message = shorten_text(post.sentence_text, 72)
+        timeline.append(
+            (
+                created_at,
+                {
+                    "id": f"post-{post.id}",
+                    "created_at": created_at.isoformat(),
+                    "activity_type": "post",
+                    "activity_label": "글 작성",
+                    "message": message or f"{book_title} 문장을 작성했습니다.",
+                    "sentence_id": post.id,
+                },
+            )
+        )
+
+    for comment in comments:
+        created_at = comment.created_at
+        if not created_at:
+            continue
+        message = shorten_text(comment.content, 72)
+        timeline.append(
+            (
+                created_at,
+                {
+                    "id": f"comment-{comment.id}",
+                    "created_at": created_at.isoformat(),
+                    "activity_type": "comment",
+                    "activity_label": "댓글 등록",
+                    "message": message or "문장 SNS에 댓글을 등록했습니다.",
+                    "sentence_id": comment.post_id,
+                },
+            )
+        )
+
+    for action in actions:
+        created_at = action.created_at
+        if not created_at:
+            continue
+        if action.action_type == "like":
+            activity_label = "좋아요"
+        else:
+            activity_label = "저장"
+
+        post_sentence = action.post.sentence_text if action.post else ""
+        message = shorten_text(post_sentence, 72)
+        default_message = f"문장 SNS 글에 {activity_label}를 남겼습니다."
+        timeline.append(
+            (
+                created_at,
+                {
+                    "id": f"{action.action_type}-{action.id}",
+                    "created_at": created_at.isoformat(),
+                    "activity_type": action.action_type,
+                    "activity_label": activity_label,
+                    "message": message or default_message,
+                    "sentence_id": action.post_id,
+                },
+            )
+        )
+
+    timeline.sort(key=lambda row: row[0], reverse=True)
+    return [row[1] for row in timeline[:limit]]
+
+
 @router.get("/overview")
 def get_mypage_overview(
     request: Request,
@@ -143,6 +251,8 @@ def get_mypage_overview(
     )
     wishlist_books = [serialize_book(row.book) for row in wishlist_rows if row.book]
     wishlist_total = db.query(Wishlist).filter(Wishlist.user_id == current_user.id).count()
+    followers_total = db.query(UserFollow).filter(UserFollow.following_id == current_user.id).count()
+    following_total = db.query(UserFollow).filter(UserFollow.follower_id == current_user.id).count()
 
     history_rows = (
         db.query(RecommendationHistory)
@@ -158,20 +268,12 @@ def get_mypage_overview(
     )
 
     review_items = build_review_items(db, history_rows)
-    record_items: List[Dict[str, Any]] = []
+    record_items = build_sns_activity_records(db, current_user.id, 20)
     theme_counter = Counter()
 
-    for index, row in enumerate(history_rows):
+    for row in history_rows:
         theme = row.theme or "growth"
         theme_counter[theme] += 1
-        record_items.append(
-            {
-                "id": review_items[index]["id"],
-                "created_at": review_items[index]["created_at"],
-                "theme": theme,
-                "message": row.user_message,
-            }
-        )
 
     total_theme = sum(theme_counter.values()) or 1
     theme_distribution = [
@@ -206,13 +308,14 @@ def get_mypage_overview(
                 else None,
             },
             "stats": {
+                "followers": followers_total,
                 "reviews": history_total,
                 "wishlist": wishlist_total,
-                "following": 0,
+                "following": following_total,
             },
             "recent_reviews": review_items[:6],
             "recent_wishlist": wishlist_books,
-            "reading_records": record_items[:10],
+            "reading_records": record_items,
             "analysis": {
                 "theme_distribution": theme_distribution,
                 "note": "독서 성향 분석은 추천 히스토리를 기반으로 계산됩니다.",

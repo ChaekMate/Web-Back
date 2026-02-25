@@ -16,6 +16,14 @@ from app.schemas.book import (
     BookCreate,
     BookUpdate,
 )
+from app.schemas.personalization import (
+    TasteProfileAnalyzeRequest,
+    TasteProfileAnalyzeResponse,
+    TasteProfileData,
+    PersonalizedCompareRequest,
+    PersonalizedCompareResponse,
+    PersonalizedBookFit,
+)
 
 __all__ = [
     "SignupRequest",
@@ -32,4 +40,10 @@ __all__ = [
     "RecommendedBookList",
     "BookCreate",
     "BookUpdate",
+    "TasteProfileAnalyzeRequest",
+    "TasteProfileAnalyzeResponse",
+    "TasteProfileData",
+    "PersonalizedCompareRequest",
+    "PersonalizedCompareResponse",
+    "PersonalizedBookFit",
 ]
