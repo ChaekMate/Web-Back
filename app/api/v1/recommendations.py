@@ -10,14 +10,20 @@ from app.core.dependencies import get_current_user
 from app.models.user import User
 from app.models.book import Book
 from app.services.recommendation_service import RecommendationService
+from app.services.personalization_service import PersonalizationService
 from app.schemas.recommendation import (
     RecommendationRequest,
     RecommendationResponse,
     RecommendedBookResponse
 )
-from app.schemas.history import (
-    RecommendationHistoryResponse,
-    RecommendationHistoryListResponse
+from app.schemas.history import RecommendationHistoryListResponse
+from app.schemas.personalization import (
+    TasteProfileAnalyzeRequest,
+    TasteProfileAnalyzeResponse,
+    TasteProfileData,
+    PersonalizedCompareRequest,
+    PersonalizedCompareResponse,
+    PersonalizedBookFit,
 )
 
 router = APIRouter()
@@ -147,3 +153,81 @@ def get_recommendation_history_detail(
             ]
         }
     }
+
+
+@router.post("/taste-profile/analyze", response_model=TasteProfileAnalyzeResponse)
+def analyze_taste_profile(
+    request: TasteProfileAnalyzeRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """사용자 독서 성향 분석 및 저장"""
+    try:
+        profile, missing_ids = PersonalizationService.analyze_and_save_profile(
+            db=db,
+            user=current_user,
+            favorite_book_ids=request.favorite_book_ids,
+            avoided_book_ids=request.avoided_book_ids,
+            include_behavior_signals=request.include_behavior_signals,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    profile_data = TasteProfileData.model_validate(
+        PersonalizationService.serialize_profile(profile)
+    )
+
+    return TasteProfileAnalyzeResponse(
+        success=True,
+        message="독서 성향 분석이 완료되었습니다.",
+        profile=profile_data,
+        missing_book_ids=missing_ids,
+    )
+
+
+@router.get("/taste-profile/me", response_model=TasteProfileData)
+def get_my_taste_profile(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """현재 사용자 독서 성향 프로파일 조회"""
+    profile = PersonalizationService.get_profile(db, current_user.id)
+    if not profile:
+        raise HTTPException(
+            status_code=404,
+            detail="Taste profile not found. Analyze profile first."
+        )
+    return TasteProfileData.model_validate(PersonalizationService.serialize_profile(profile))
+
+
+@router.post("/compare/personalized", response_model=PersonalizedCompareResponse)
+def compare_books_personalized(
+    request: PersonalizedCompareRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """사용자 성향 기반 도서 비교"""
+    try:
+        result = PersonalizationService.compare_books_for_user(
+            db=db,
+            user=current_user,
+            book_ids=request.book_ids,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "not found" in message.lower():
+            raise HTTPException(status_code=404, detail=message)
+        raise HTTPException(status_code=400, detail=message)
+
+    books = [
+        PersonalizedBookFit.model_validate(book_result)
+        for book_result in result["books"]
+    ]
+
+    return PersonalizedCompareResponse(
+        success=True,
+        recommended_book_id=result["recommended_book_id"],
+        recommended_reason=result["recommended_reason"],
+        books=books,
+        not_found_ids=result["not_found_ids"],
+    )
