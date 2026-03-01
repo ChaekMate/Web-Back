@@ -407,7 +407,7 @@ class PersonalizationService:
 
         if reasons:
             return " / ".join(reasons[:2])
-        return "현재 프로파일과 직접적인 겹침은 적지만 기본 품질 지표가 안정적입니다"
+        return "추천 데이터 기반으로 선별했습니다"
 
     @staticmethod
     def score_book_fit(profile: UserTasteProfile, book: Book) -> dict:
