@@ -2,6 +2,11 @@
 AI 추천 API 엔드포인트
 """
 
+import logging
+import hashlib
+import json
+from datetime import datetime, timedelta
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -9,8 +14,10 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models.user import User
 from app.models.book import Book
+from app.models.ai_discussion_session import AIDiscussionSession
 from app.services.recommendation_service import RecommendationService
 from app.services.personalization_service import PersonalizationService
+from app.services.ai_feature_service import AIFeatureService
 from app.schemas.recommendation import (
     RecommendationRequest,
     RecommendationResponse,
@@ -24,9 +31,292 @@ from app.schemas.personalization import (
     PersonalizedCompareRequest,
     PersonalizedCompareResponse,
     PersonalizedBookFit,
+    BookDiscussionRequest,
+    BookDiscussionResponse,
+    DiscussionHistoryItem,
+    DiscussionHistoryTurn,
+    DiscussionHistoryBook,
+    DiscussionHistoryListResponse,
+    DiscussionHistoryDetailResponse,
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+HOME_PERSONALIZED_CACHE_TTL = timedelta(minutes=8)
+_home_personalized_cache: dict[str, tuple[datetime, RecommendationResponse]] = {}
+
+
+def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str:
+    if profile is None:
+        profile_sig = "no_profile"
+    else:
+        updated_at = getattr(profile, "updated_at", None)
+        updated_text = updated_at.isoformat() if updated_at else ""
+        version_text = str(getattr(profile, "profile_version", ""))
+        summary_text = str(getattr(profile, "profile_summary", "") or "")
+        summary_hash = hashlib.md5(summary_text.encode("utf-8")).hexdigest()[:8]
+        profile_sig = f"v={version_text}|u={updated_text}|s={summary_hash}"
+    return f"user={user_id}|limit={limit}|{profile_sig}"
+
+
+def _get_cached_home_personalized_response(cache_key: str) -> RecommendationResponse | None:
+    cached = _home_personalized_cache.get(cache_key)
+    if not cached:
+        return None
+
+    expires_at, response = cached
+    if datetime.utcnow() >= expires_at:
+        _home_personalized_cache.pop(cache_key, None)
+        return None
+    return response
+
+
+def _set_cached_home_personalized_response(cache_key: str, response: RecommendationResponse) -> None:
+    if len(_home_personalized_cache) > 256:
+        now = datetime.utcnow()
+        expired_keys = [key for key, (expires_at, _) in _home_personalized_cache.items() if expires_at <= now]
+        for key in expired_keys:
+            _home_personalized_cache.pop(key, None)
+        if len(_home_personalized_cache) > 256:
+            _home_personalized_cache.clear()
+
+    _home_personalized_cache[cache_key] = (datetime.utcnow() + HOME_PERSONALIZED_CACHE_TTL, response)
+
+
+def _ordered_books_by_ids(db: Session, book_ids: list[int]) -> list[Book]:
+    if not book_ids:
+        return []
+    books = db.query(Book).filter(Book.id.in_(book_ids)).all()
+    book_map = {book.id: book for book in books}
+    return [book_map[book_id] for book_id in book_ids if book_id in book_map]
+
+
+def _build_followup_direct_reply(user_message: str, books: list[Book]) -> str | None:
+    if not books:
+        return None
+
+    if RecommendationService.is_reason_question(user_message):
+        top_titles = [book.title for book in books[:3] if book.title]
+        titles_text = ", ".join([f"'{title}'" for title in top_titles]) if top_titles else "직전 추천 도서"
+        return (
+            f"직전에 추천드린 {titles_text}는 질문에 담긴 키워드와 분위기를 우선 맞춰 고른 결과예요. "
+            "원하시면 지금 기준을 더 좁혀서 완전히 다른 결의 책으로 다시 골라드릴게요."
+        )
+
+    target_index = RecommendationService.extract_followup_book_index(user_message)
+    if target_index is not None and 0 <= target_index < len(books):
+        book = books[target_index]
+        summary = RecommendationService.trim_text(book.description or "", limit=180)
+        if summary:
+            return (
+                f"{target_index + 1}번째로 추천드린 '{book.title}'는 {summary} "
+                "이런 방향의 책이에요."
+            )
+        return (
+            f"{target_index + 1}번째 책 '{book.title}'은 '{book.author}' 저자의 도서이고, "
+            f"테마는 '{book.theme}'에 가까워요."
+        )
+
+    return None
+
+
+def _build_followup_context_note(latest_books: list[Book]) -> str:
+    if not latest_books:
+        return ""
+    lines = [
+        f"- {index + 1}번째 | 제목={book.title} | 저자={book.author} | 테마={book.theme} | 요약={RecommendationService.trim_text(book.description or '', 120)}"
+        for index, book in enumerate(latest_books[:5])
+    ]
+    joined = "\n".join(lines)
+    return (
+        "사용자는 직전 추천 결과에 대해 후속 질문 중입니다. "
+        "새로운 추천을 강제로 하지 말고 아래 목록을 기준으로 먼저 답하세요.\n"
+        f"{joined}"
+    )
+
+
+def _build_conversational_recommendation_message(
+    user_message: str,
+    base_message: str,
+    selected_books: list[Book],
+    fallback_applied: bool,
+) -> str:
+    normalized_message = RecommendationService.trim_text(user_message, limit=120)
+    lower = (user_message or "").lower()
+    titles = [book.title for book in selected_books if getattr(book, "title", None)]
+    first_theme = (selected_books[0].theme or "").lower() if selected_books else ""
+    seed_source = f"{normalized_message}|{'|'.join(titles[:3])}|{first_theme}"
+    seed_value = int(hashlib.md5(seed_source.encode("utf-8")).hexdigest()[:8], 16)
+
+    def pick(options: list[str], offset: int = 0) -> str:
+        if not options:
+            return ""
+        return options[(seed_value + offset) % len(options)]
+
+    emotion_openers = [
+        "지금 마음이 많이 소모된 상태일 수 있겠어요. 너무 무리하지 않는 흐름으로 골라봤어요.",
+        "요즘 감정 에너지가 떨어질 때는 읽기 부담이 덜한 책이 더 도움이 되더라고요.",
+        "마음 정리가 필요한 시점으로 보여서, 감정선을 해치지 않는 방향으로 추렸어요.",
+    ]
+    love_openers = [
+        "관계와 감정 결을 중요하게 보고 계신 것 같아 그 결에 맞춰 골랐어요.",
+        "사랑/관계 맥락은 미세한 온도차가 중요해서 감정선 중심으로 추렸어요.",
+        "연애나 관계 이야기는 공감 포인트가 핵심이라 그 부분이 강한 책을 우선 뽑았어요.",
+    ]
+    work_openers = [
+        "당장 적용 가능한 관점이 필요해 보여서 실전형 책 위주로 구성했어요.",
+        "업무/커리어에 바로 연결되는 책을 우선순위로 두고 추천했어요.",
+        "실효성 있는 인사이트를 빨리 얻을 수 있는 흐름으로 정리해봤어요.",
+    ]
+    growth_openers = [
+        "성장 의도가 분명해서 읽고 행동으로 이어지기 쉬운 책 위주로 골랐어요.",
+        "배움의 밀도를 올릴 수 있는 책부터 먼저 배치했어요.",
+        "한 단계 확장되는 느낌을 줄 수 있는 방향으로 추천 순서를 잡았어요.",
+    ]
+    neutral_openers = [
+        "말씀해주신 포인트를 바탕으로 결이 잘 맞는 책부터 정리했어요.",
+        "요청하신 맥락에 맞춰 과하게 무겁지 않으면서도 밀도 있는 책으로 추렸어요.",
+        "입력해주신 상황을 기준으로 지금 읽기 좋은 우선순위로 묶어봤어요.",
+    ]
+
+    if any(word in lower for word in ["우울", "불안", "지치", "힘들", "외롭", "슬프", "번아웃"]):
+        opener = pick(emotion_openers, 1)
+    elif any(word in lower for word in ["사랑", "연애", "로맨스", "이별"]):
+        opener = pick(love_openers, 2)
+    elif any(word in lower for word in ["관계", "우정", "친구", "대인관계", "인간관계"]):
+        opener = pick(
+            [
+                "사람 사이의 거리와 온도를 다루는 책이 필요한 상황으로 보여요.",
+                "관계 주제는 현실 적용이 중요해서 공감과 실천 포인트가 있는 책으로 골랐어요.",
+                "우정/대인관계 맥락에 맞춰 읽고 바로 써먹을 수 있는 결로 추렸어요.",
+            ],
+            12,
+        )
+    elif any(word in lower for word in ["일", "업무", "직장", "커리어", "성과"]):
+        opener = pick(work_openers, 3)
+    elif any(word in lower for word in ["성장", "배움", "공부", "자기계발", "목표"]):
+        opener = pick(growth_openers, 4)
+    else:
+        opener = pick(neutral_openers, 5)
+
+    ai_summary = RecommendationService.trim_text(base_message, limit=140)
+    if ai_summary and "추천해드립니다" not in ai_summary and "추천을 제공합니다" not in ai_summary:
+        context_line = ai_summary
+    else:
+        context_by_theme = {
+            "healing": [
+                "정서적 피로를 낮추면서 몰입할 수 있는 흐름으로 골랐어요.",
+                "지금 감정 상태에서 부담이 덜한 톤의 책을 우선 배치했어요.",
+            ],
+            "work": [
+                "실무 감각과 판단력에 도움이 되는 책을 먼저 올렸어요.",
+                "업무 상황에 직접 연결되는 내용 중심으로 후보를 좁혔어요.",
+            ],
+            "growth": [
+                "배움 밀도를 높일 수 있는 주제 흐름을 기준으로 정리했어요.",
+                "장기적으로 시야를 넓히는 데 도움이 되는 축으로 추렸어요.",
+            ],
+            "goals": [
+                "목표 실행에 옮기기 쉬운 책을 우선순위로 두었어요.",
+                "동기보다 실행 유지에 도움이 되는 방향으로 골랐어요.",
+            ],
+        }
+        context_line = pick(context_by_theme.get(first_theme, neutral_openers), 6)
+
+    if any(word in lower for word in ["우울", "불안", "지치", "힘들", "외롭", "슬프", "번아웃"]):
+        book_templates = [
+            "먼저 '{a}'부터 가볍게 시작하고, 이어서 '{b}'로 확장해보세요.",
+            "초반에는 '{a}'를 추천드리고, 두 번째로 '{b}'를 이어 읽으면 흐름이 좋아요.",
+            "'{a}'와 '{b}' 조합이 지금 질문 맥락과 가장 안정적으로 맞아요.",
+        ]
+    else:
+        book_templates = [
+            "'{a}'부터 확인해보시면 왜 이 조합을 추천했는지 바로 감이 오실 거예요.",
+            "첫 선택으로 '{a}'를 권하고, 취향에 맞으면 비슷한 결로 더 좁혀드릴게요.",
+            "우선 '{a}' 한 권만 먼저 보셔도 방향 판단이 쉬울 거예요.",
+        ]
+
+    if len(titles) >= 2:
+        book_line = pick(book_templates, 7).format(a=titles[0], b=titles[1])
+    elif len(titles) == 1:
+        book_line = pick(book_templates, 8).format(a=titles[0], b=titles[0])
+    else:
+        book_line = pick(
+            [
+                "이번에는 추천 후보를 좁게 잡아 올렸으니 상단 순서대로 보시면 됩니다.",
+                "상단에 노출된 순서가 현재 질문 적합도 기준 우선순위예요.",
+                "우선 앞쪽에 배치된 책부터 확인하시면 시간 낭비를 줄일 수 있어요.",
+            ],
+            9,
+        )
+
+    follow_up = (
+        pick(
+            [
+                "원하시면 다음 답변에서 길이, 분위기, 난이도까지 더 촘촘하게 맞춰드릴게요.",
+                "다음엔 피하고 싶은 키워드까지 반영해서 더 날카롭게 좁혀드릴 수 있어요.",
+                "원하면 한 권씩 비교해서 지금 시점에 가장 맞는 1권만 골라드릴게요.",
+            ],
+            10,
+        )
+        if not fallback_applied
+        else pick(
+            [
+                "원하시면 다음 답변에서 선호/비선호 키워드를 더 받아서 정확도를 높일게요.",
+                "다음에는 원하는 분위기와 피하고 싶은 소재를 함께 반영해 다시 추리겠습니다.",
+                "추가 조건을 주시면 같은 테마 안에서도 더 정밀하게 다시 추천할게요.",
+            ],
+            11,
+        )
+    )
+
+    return f"{opener} {context_line} {book_line} {follow_up}"
+
+
+def _safe_load_list_json(raw: str) -> list:
+    if not raw:
+        return []
+    try:
+        loaded = json.loads(raw)
+    except Exception:
+        return []
+    return loaded if isinstance(loaded, list) else []
+
+
+def _build_discussion_history_item(
+    session_row: AIDiscussionSession,
+    book_map: dict[int, Book],
+) -> DiscussionHistoryItem:
+    turns = _safe_load_list_json(session_row.conversation_history)
+    last_turn = turns[-1] if turns else {}
+    if not isinstance(last_turn, dict):
+        last_turn = {}
+
+    book = book_map.get(session_row.book_id)
+    book_payload = None
+    if book:
+        book_payload = DiscussionHistoryBook(
+            id=book.id,
+            title=book.title or f"도서 #{book.id}",
+            author=book.author or "저자 미상",
+            publisher=book.publisher,
+            cover_image=book.cover_image,
+            description=book.description,
+            price=book.price,
+            rating=book.rating,
+        )
+
+    return DiscussionHistoryItem(
+        discussion_id=session_row.discussion_id,
+        book_id=session_row.book_id,
+        topic=session_row.topic or "",
+        turn_count=int(session_row.turn_count or 0),
+        last_user_message=str(last_turn.get("user") or ""),
+        last_assistant_message=str(last_turn.get("assistant") or ""),
+        book=book_payload,
+        created_at=session_row.created_at.isoformat() if session_row.created_at else None,
+        updated_at=session_row.updated_at.isoformat() if session_row.updated_at else None,
+    )
 
 
 @router.post("/chat", response_model=RecommendationResponse)
@@ -36,24 +326,222 @@ def chat_recommendation(
     current_user: User = Depends(get_current_user)
 ):
     """AI 추천 채팅 (로그인 필수)"""
-    
-    # AI 추천
-    ai_message, books, theme = RecommendationService.get_recommendations(
+
+    profile = PersonalizationService.get_profile(db, current_user.id)
+    profile_summary = profile.profile_summary if profile else ""
+    intent = RecommendationService.classify_user_intent(request.message)
+
+    # 0) 추천 요청이 아닌 일반 대화는 챗봇 답변만 반환
+    if intent != "recommend":
+        recent_histories, _ = RecommendationService.get_user_histories(
+            db=db,
+            user=current_user,
+            limit=3,
+            offset=0,
+        )
+        recent_dialogue = "\n".join(
+            [f"Q: {row.user_message}\nA: {row.ai_response}" for row in recent_histories]
+        )
+
+        followup_context_note = ""
+        followup_books: list[Book] = []
+        if intent == "followup":
+            latest_reco_history = RecommendationService.get_latest_recommendation_history(
+                db=db,
+                user=current_user,
+            )
+            if latest_reco_history:
+                latest_ids = RecommendationService.parse_recommended_book_ids(
+                    latest_reco_history.recommended_book_ids
+                )
+                followup_books = _ordered_books_by_ids(db, latest_ids[:5])
+                direct_followup_reply = _build_followup_direct_reply(
+                    user_message=request.message,
+                    books=followup_books,
+                )
+                if direct_followup_reply:
+                    RecommendationService.save_history(
+                        db=db,
+                        user=current_user,
+                        user_message=request.message,
+                        ai_response=direct_followup_reply,
+                        book_ids=[],
+                        theme="chat",
+                    )
+                    return RecommendationResponse(
+                        success=True,
+                        message=direct_followup_reply,
+                        books=[],
+                        ai_provider="rule",
+                        ai_model="followup-rule",
+                        fallback_applied=False,
+                        fallback_reason=None,
+                    )
+                followup_context_note = _build_followup_context_note(followup_books)
+
+        chat_result = AIFeatureService.chat_with_user(
+            user_message=request.message,
+            profile_summary=profile_summary or "",
+            recent_dialogue=recent_dialogue,
+            context_note=followup_context_note,
+        )
+
+        fallback_applied = chat_result.get("provider") == "fallback"
+        fallback_reason = chat_result.get("fallback_reason") if fallback_applied else None
+        provider_attempts = chat_result.get("provider_attempts")
+        if fallback_applied:
+            logger.warning(
+                "recommendations.chat fallback(chat-only) user_id=%s reason=%s attempts=%s",
+                current_user.id,
+                fallback_reason or "ai_response_unavailable",
+                provider_attempts or "",
+            )
+
+        history_response = chat_result.get("reply") or "좋아요. 계속 이야기해볼까요?"
+        if fallback_applied and fallback_reason:
+            history_response = f"{history_response} [fallback_reason:{fallback_reason}]"
+
+        saved_history = RecommendationService.save_history(
+            db=db,
+            user=current_user,
+            user_message=request.message,
+            ai_response=history_response,
+            book_ids=[],
+            theme="chat",
+        )
+
+        if fallback_applied:
+            provider_attempts_text = provider_attempts if isinstance(provider_attempts, str) else (
+                str(provider_attempts) if provider_attempts is not None else None
+            )
+            RecommendationService.save_failure_case(
+                db=db,
+                user=current_user,
+                source_history_id=saved_history.id,
+                stage="chat_only",
+                failure_reason=fallback_reason or "ai_response_unavailable",
+                provider_attempts=provider_attempts_text,
+                ai_provider=chat_result.get("provider"),
+                ai_model=chat_result.get("model"),
+                user_message=request.message,
+                ai_response=history_response,
+                book_ids=[],
+                theme="chat",
+            )
+
+        return RecommendationResponse(
+            success=True,
+            message=chat_result.get("reply") or "좋아요. 계속 이야기해볼까요?",
+            books=[],
+            ai_provider=chat_result.get("provider"),
+            ai_model=chat_result.get("model"),
+            fallback_applied=fallback_applied,
+            fallback_reason=fallback_reason,
+        )
+
+    # 1) 최근 추천 이력 기반 중복 제거 + 기본 후보군 구성
+    recent_excluded_ids = RecommendationService.get_recent_recommended_book_ids(
+        db=db,
+        user=current_user,
+        history_limit=20,
+        max_ids=120,
+    )
+
+    fallback_message, books, theme = RecommendationService.get_recommendations(
         db=db,
         message=request.message,
-        limit=5
+        limit=12,
+        exclude_book_ids=recent_excluded_ids,
     )
-    
+
+    if len(books) < 5:
+        existing_ids = [book.id for book in books]
+        extra_query = db.query(Book)
+        if recent_excluded_ids:
+            extra_query = extra_query.filter(~Book.id.in_(recent_excluded_ids))
+        if existing_ids:
+            extra_query = extra_query.filter(~Book.id.in_(existing_ids))
+        extra_books = (
+            extra_query.order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            .limit(5 - len(books))
+            .all()
+        )
+        if len(extra_books) < (5 - len(books)):
+            fallback_extra_query = db.query(Book)
+            if existing_ids:
+                fallback_extra_query = fallback_extra_query.filter(~Book.id.in_(existing_ids))
+            fallback_extra_books = (
+                fallback_extra_query.order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                .limit((5 - len(books)) - len(extra_books))
+                .all()
+            )
+            extra_books.extend(fallback_extra_books)
+        books.extend(extra_books)
+
+    # 2) 개인 성향 + 모델 라우팅 기반 AI 추천
+    ai_result = AIFeatureService.recommend_books(
+        message=request.message,
+        profile_summary=profile_summary or "",
+        candidate_books=books,
+        top_k=min(5, len(books)),
+    )
+
+    selected_books = ai_result.get("books") or books
+    ai_message = ai_result.get("analysis") or fallback_message
+    reason_map = ai_result.get("reasons") or {}
+    fallback_applied = ai_result.get("provider") == "fallback"
+    fallback_reason = ai_result.get("fallback_reason") if fallback_applied else None
+    provider_attempts = ai_result.get("provider_attempts")
+
+    if fallback_applied:
+        fallback_reason = fallback_reason or "ai_response_unavailable"
+        logger.warning(
+            "recommendations.chat fallback user_id=%s reason=%s attempts=%s",
+            current_user.id,
+            fallback_reason,
+            provider_attempts or "",
+        )
+
+    display_message = _build_conversational_recommendation_message(
+        user_message=request.message,
+        base_message=ai_message,
+        selected_books=selected_books,
+        fallback_applied=fallback_applied,
+    )
+
+    history_ai_response = display_message
+    if fallback_applied and fallback_reason:
+        history_ai_response = f"{display_message} [fallback_reason:{fallback_reason}]"
+
     # 히스토리 저장
-    book_ids = [book.id for book in books]
-    RecommendationService.save_history(
+    book_ids = [book.id for book in selected_books]
+    saved_history = RecommendationService.save_history(
         db=db,
         user=current_user,
         user_message=request.message,
-        ai_response=ai_message,
+        ai_response=history_ai_response,
         book_ids=book_ids,
         theme=theme
     )
+
+    if fallback_applied:
+        provider_attempts_text = provider_attempts if isinstance(provider_attempts, str) else (
+            str(provider_attempts) if provider_attempts is not None else None
+        )
+        RecommendationService.save_failure_case(
+            db=db,
+            user=current_user,
+            source_history_id=saved_history.id,
+            stage="recommend",
+            failure_reason=fallback_reason or "ai_response_unavailable",
+            provider_attempts=provider_attempts_text,
+            ai_provider=ai_result.get("provider"),
+            ai_model=ai_result.get("model"),
+            user_message=request.message,
+            ai_response=history_ai_response,
+            book_ids=book_ids,
+            theme=theme,
+        )
     
     # 추천 이유 생성
     theme_reasons = {
@@ -73,16 +561,158 @@ def chat_recommendation(
             price=book.price,
             rating=book.rating,
             theme=book.theme,
-            reason=theme_reasons.get(book.theme, "추천 도서")
+            reason=reason_map.get(book.id, theme_reasons.get(book.theme, "추천 도서"))
         )
-        for book in books
+        for book in selected_books
     ]
     
     return RecommendationResponse(
         success=True,
-        message=ai_message,
-        books=recommended_books
+        message=display_message,
+        books=recommended_books,
+        ai_provider=ai_result.get("provider"),
+        ai_model=ai_result.get("model"),
+        fallback_applied=fallback_applied,
+        fallback_reason=fallback_reason,
     )
+
+
+@router.get("/home/personalized-books", response_model=RecommendationResponse)
+def get_home_personalized_books(
+    limit: int = Query(default=4, ge=1, le=8),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """추천 페이지 상단 개인화 AI 추천 도서 조회."""
+    profile = PersonalizationService.get_profile(db, current_user.id)
+    profile_summary = profile.profile_summary if profile else ""
+    cache_key = _build_home_personalized_cache_key(current_user.id, limit, profile)
+    cached_response = _get_cached_home_personalized_response(cache_key)
+    if cached_response is not None:
+        return cached_response
+
+    candidate_limit = max(24, limit * 8)
+    if profile:
+        serialized = PersonalizationService.serialize_profile(profile)
+        preferred_themes = [
+            str(item.get("name", "")).strip().lower()
+            for item in serialized.get("preferred_themes", [])
+            if isinstance(item, dict) and str(item.get("name", "")).strip()
+        ][:3]
+
+        candidate_query = db.query(Book)
+        if preferred_themes:
+            candidate_query = candidate_query.filter(Book.theme.in_(preferred_themes))
+        candidate_books = (
+            candidate_query
+            .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            .limit(candidate_limit)
+            .all()
+        )
+        if len(candidate_books) < max(12, limit * 4):
+            existing_ids = {book.id for book in candidate_books}
+            supplement_query = db.query(Book)
+            if existing_ids:
+                supplement_query = supplement_query.filter(~Book.id.in_(existing_ids))
+            supplements = (
+                supplement_query
+                .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                .limit(max(12, limit * 4) - len(candidate_books))
+                .all()
+            )
+            candidate_books.extend(supplements)
+    else:
+        candidate_books = (
+            db.query(Book)
+            .order_by(Book.is_popular.desc(), Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            .limit(candidate_limit)
+            .all()
+        )
+
+    if not candidate_books:
+        return RecommendationResponse(
+            success=True,
+            message="추천 가능한 도서 데이터가 아직 충분하지 않습니다.",
+            books=[],
+            ai_provider="fallback",
+            ai_model="rule-based",
+            fallback_applied=True,
+            fallback_reason="no_candidate_books",
+        )
+
+    fit_score_map: dict[int, float] = {}
+    fit_reason_map: dict[int, str] = {}
+    if profile:
+        scored_candidates = []
+        for book in candidate_books:
+            scored = PersonalizationService.score_book_fit(profile, book)
+            scored_candidates.append((book, float(scored.get("fit_score", 0.0)), str(scored.get("fit_reason", "")).strip()))
+        scored_candidates.sort(key=lambda row: row[1], reverse=True)
+        narrowed = scored_candidates[: max(limit * 4, 16)]
+        candidate_books = [row[0] for row in narrowed]
+        fit_score_map = {book.id: score for book, score, _ in narrowed}
+        fit_reason_map = {book.id: reason for book, _, reason in narrowed if reason}
+
+    ai_message_seed = (
+        "추천 페이지 상단 개인화 영역에 노출할 도서를 고르는 요청입니다. "
+        "사용자 독서 성향에 맞는 책을 우선하고, 비슷한 책만 반복되지 않게 4권을 선별해줘."
+    )
+    ai_result = AIFeatureService.recommend_books(
+        message=ai_message_seed,
+        profile_summary=profile_summary or "독서 성향 데이터 없음",
+        candidate_books=candidate_books,
+        top_k=limit,
+    )
+    selected_books = list(ai_result.get("books") or [])
+
+    if len(selected_books) < limit:
+        used_ids = {book.id for book in selected_books}
+        for book in candidate_books:
+            if book.id in used_ids:
+                continue
+            selected_books.append(book)
+            used_ids.add(book.id)
+            if len(selected_books) >= limit:
+                break
+
+    selected_books = selected_books[:limit]
+    reason_map = ai_result.get("reasons") or {}
+    fallback_applied = ai_result.get("provider") == "fallback"
+    fallback_reason = ai_result.get("fallback_reason") if fallback_applied else None
+
+    response_message = ""
+
+    recommended_books = [
+        RecommendedBookResponse(
+            id=book.id,
+            title=book.title,
+            author=(book.author or "").replace("^", ", "),
+            cover_image=book.cover_image,
+            description=book.description,
+            price=book.price,
+            rating=float(book.rating or 0.0),
+            theme=book.theme or "growth",
+            reason=str(
+                reason_map.get(book.id)
+                or fit_reason_map.get(book.id)
+                or "사용자 성향과 도서 데이터 기반으로 추천했습니다."
+            ),
+            match_score=round(float(fit_score_map.get(book.id, 0.0)), 1) if profile else None,
+        )
+        for book in selected_books
+    ]
+
+    response_payload = RecommendationResponse(
+        success=True,
+        message=response_message,
+        books=recommended_books,
+        ai_provider=ai_result.get("provider"),
+        ai_model=ai_result.get("model"),
+        fallback_applied=fallback_applied,
+        fallback_reason=fallback_reason,
+    )
+    _set_cached_home_personalized_response(cache_key, response_payload)
+    return response_payload
 
 
 @router.get("/history", response_model=RecommendationHistoryListResponse)
@@ -155,6 +785,33 @@ def get_recommendation_history_detail(
     }
 
 
+@router.delete("/history/{history_id}")
+def delete_recommendation_history(
+    history_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """특정 추천 히스토리 삭제 (로그인 필수)"""
+
+    deleted = RecommendationService.delete_history_by_id(
+        db=db,
+        user=current_user,
+        history_id=history_id
+    )
+
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="History not found"
+        )
+
+    return {
+        "success": True,
+        "message": "History deleted successfully",
+        "history_id": history_id
+    }
+
+
 @router.post("/taste-profile/analyze", response_model=TasteProfileAnalyzeResponse)
 def analyze_taste_profile(
     request: TasteProfileAnalyzeRequest,
@@ -219,15 +876,238 @@ def compare_books_personalized(
             raise HTTPException(status_code=404, detail=message)
         raise HTTPException(status_code=400, detail=message)
 
-    books = [
-        PersonalizedBookFit.model_validate(book_result)
-        for book_result in result["books"]
-    ]
+    profile = PersonalizationService.get_profile(db, current_user.id)
+    profile_summary = profile.profile_summary if profile else ""
+
+    raw_books = db.query(Book).filter(Book.id.in_(request.book_ids)).all()
+    raw_book_map = {book.id: book for book in raw_books}
+    ordered_books = [raw_book_map[book_id] for book_id in request.book_ids if book_id in raw_book_map]
+
+    base_scores = {item["id"]: float(item["fit_score"]) for item in result["books"]}
+    ai_compare = AIFeatureService.compare_books(
+        profile_summary=profile_summary,
+        books=ordered_books,
+        base_fit_scores=base_scores,
+    )
+
+    insight_map = ai_compare.get("insights", {})
+
+    merged_books = []
+    for book_result in result["books"]:
+        payload = dict(book_result)
+        insight = insight_map.get(payload["id"]) or {}
+        payload["ai_fit_score"] = insight.get("ai_fit_score")
+        payload["blended_fit_score"] = insight.get("blended_fit_score")
+        payload["ai_pros"] = insight.get("pros", [])
+        payload["ai_cons"] = insight.get("cons", [])
+        merged_books.append(payload)
+
+    merged_books.sort(
+        key=lambda item: float(item.get("blended_fit_score") or item.get("fit_score") or 0.0),
+        reverse=True,
+    )
+    books = [PersonalizedBookFit.model_validate(book_result) for book_result in merged_books]
+
+    recommended_book_id = ai_compare.get("winner_book_id") or result["recommended_book_id"]
+    recommended_reason = ai_compare.get("summary") or result["recommended_reason"]
 
     return PersonalizedCompareResponse(
         success=True,
-        recommended_book_id=result["recommended_book_id"],
-        recommended_reason=result["recommended_reason"],
+        recommended_book_id=recommended_book_id,
+        recommended_reason=recommended_reason,
         books=books,
         not_found_ids=result["not_found_ids"],
+        ai_summary=ai_compare.get("summary"),
+        ai_provider=ai_compare.get("provider"),
+        ai_model=ai_compare.get("model"),
     )
+
+
+@router.get("/discuss/history", response_model=DiscussionHistoryListResponse)
+def get_discussion_histories(
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(AIDiscussionSession)
+        .filter(AIDiscussionSession.user_id == current_user.id)
+        .order_by(AIDiscussionSession.updated_at.desc(), AIDiscussionSession.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    total = (
+        db.query(AIDiscussionSession)
+        .filter(AIDiscussionSession.user_id == current_user.id)
+        .count()
+    )
+
+    book_ids = list({row.book_id for row in rows if row.book_id})
+    books = db.query(Book).filter(Book.id.in_(book_ids)).all() if book_ids else []
+    book_map = {book.id: book for book in books}
+
+    data = [_build_discussion_history_item(row, book_map) for row in rows]
+    return DiscussionHistoryListResponse(success=True, total=total, data=data)
+
+
+@router.get("/discuss/history/{discussion_id}", response_model=DiscussionHistoryDetailResponse)
+def get_discussion_history_detail(
+    discussion_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = (
+        db.query(AIDiscussionSession)
+        .filter(
+            AIDiscussionSession.discussion_id == discussion_id,
+            AIDiscussionSession.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Discussion history not found")
+
+    book = db.query(Book).filter(Book.id == row.book_id).first()
+    book_map = {book.id: book} if book else {}
+    item = _build_discussion_history_item(row, book_map)
+
+    history_rows = _safe_load_list_json(row.conversation_history)
+    turns: list[DiscussionHistoryTurn] = []
+    for turn in history_rows:
+        if not isinstance(turn, dict):
+            continue
+        turns.append(
+            DiscussionHistoryTurn(
+                user=str(turn.get("user") or ""),
+                assistant=str(turn.get("assistant") or ""),
+                provider=str(turn.get("provider") or "") or None,
+                model=str(turn.get("model") or "") or None,
+                created_at=str(turn.get("created_at") or "") or None,
+            )
+        )
+
+    return DiscussionHistoryDetailResponse(
+        success=True,
+        data=item,
+        conversation_history=turns,
+    )
+
+
+@router.delete("/discuss/history/{discussion_id}")
+def delete_discussion_history(
+    discussion_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = (
+        db.query(AIDiscussionSession)
+        .filter(
+            AIDiscussionSession.discussion_id == discussion_id,
+            AIDiscussionSession.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Discussion history not found")
+
+    db.delete(row)
+    db.commit()
+
+    return {
+        "success": True,
+        "message": "Discussion history deleted successfully",
+        "discussion_id": discussion_id,
+    }
+
+
+@router.post("/discuss/book", response_model=BookDiscussionResponse)
+def discuss_book(
+    request: BookDiscussionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """도서 문맥 기반 AI 토론.
+
+    - 세션 시작: discussion_id 없이 호출 -> 세션 생성
+    - 세션 이어가기: discussion_id와 함께 호출 -> 저장된 컨텍스트 재사용
+    - 각 턴마다 include_web_context=true면 Anthropic Web Search를 모델이 필요 시 자동 사용
+    """
+    user_id = current_user.id
+
+    if request.discussion_id:
+        try:
+            discuss_result = AIFeatureService.continue_discussion_session(
+                db=db,
+                discussion_id=request.discussion_id,
+                user_id=user_id,
+                user_message=request.user_message,
+                topic=request.topic,
+                include_web_context=request.include_web_context,
+            )
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Discussion session not found")
+
+        return BookDiscussionResponse(
+            success=True,
+            discussion_id=str(discuss_result["discussion_id"]),
+            stance=discuss_result["stance"],
+            answer=discuss_result["answer"],
+            references=discuss_result.get("references", []),
+            context_sources=discuss_result.get("context_sources", []),
+            context_chunk_count=int(discuss_result.get("context_chunk_count", 0)),
+            used_cached_context=bool(discuss_result.get("used_cached_context", True)),
+            web_search_used=bool(discuss_result.get("web_search_used", False)),
+            web_search_reference_count=int(discuss_result.get("web_search_reference_count", 0)),
+            ai_provider=discuss_result.get("provider"),
+            ai_model=discuss_result.get("model"),
+            persona_id=discuss_result.get("persona_id"),
+            persona_name=discuss_result.get("persona_name"),
+        )
+
+    if not request.book_id:
+        raise HTTPException(status_code=400, detail="book_id is required when starting a discussion")
+    if not request.topic:
+        raise HTTPException(status_code=400, detail="topic is required when starting a discussion")
+
+    book = db.query(Book).filter(Book.id == request.book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    discuss_result = AIFeatureService.start_discussion_session(
+        db=db,
+        user_id=user_id,
+        book=book,
+        topic=request.topic,
+        first_user_message=request.user_message,
+        include_web_context=request.include_web_context,
+        max_chunks=request.max_context_chunks,
+    )
+
+    return BookDiscussionResponse(
+        success=True,
+        discussion_id=str(discuss_result["discussion_id"]),
+        stance=discuss_result["stance"],
+        answer=discuss_result["answer"],
+        references=discuss_result.get("references", []),
+        context_sources=discuss_result.get("context_sources", []),
+        context_chunk_count=int(discuss_result.get("context_chunk_count", 0)),
+        used_cached_context=bool(discuss_result.get("used_cached_context", False)),
+        web_search_used=bool(discuss_result.get("web_search_used", False)),
+        web_search_reference_count=int(discuss_result.get("web_search_reference_count", 0)),
+        ai_provider=discuss_result.get("provider"),
+        ai_model=discuss_result.get("model"),
+        persona_id=discuss_result.get("persona_id"),
+        persona_name=discuss_result.get("persona_name"),
+    )
+
+
+@router.get("/ai-routing")
+def get_ai_routing():
+    """기능별 모델 라우팅 상태 조회"""
+    return {
+        "success": True,
+        "routing": AIFeatureService.get_routing_config(),
+    }
