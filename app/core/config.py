@@ -82,7 +82,7 @@ class Settings:
     # ==================== AI Curator 설정 ====================
     AI_CURATOR_PATH: str = os.getenv(
         "AI_CURATOR_PATH",
-        str(Path(__file__).parent.parent.parent.parent / "AI" / "ai" / "curator"),
+        str(Path(__file__).parent.parent.parent.parent / "AI" / "curator"),
     )
 
     # ==================== 파일 업로드 설정 ====================

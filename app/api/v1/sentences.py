@@ -3,8 +3,10 @@
 """
 
 from datetime import datetime, timedelta
+import hashlib
 from pathlib import Path
-from typing import List, Optional
+import re
+from typing import Dict, List, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
@@ -22,12 +24,16 @@ from app.models.sentence_post import SentencePost
 from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
+from app.services.ai_feature_service import AIFeatureService
 
 router = APIRouter()
 
 DEFAULT_IMAGE = "/src/images/default-profile.svg"
 DEFAULT_AVATAR = "/src/images/default-profile.svg"
 SENTENCE_UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent.parent / "static" / "sentence-images"
+SENTENCE_AI_COMMENT_CACHE_TTL = timedelta(minutes=40)
+SENTENCE_AI_COMMENT_CACHE_VERSION = "v2"
+_sentence_ai_comment_cache: Dict[str, tuple[datetime, dict]] = {}
 
 
 class SentenceCreateRequest(BaseModel):
@@ -53,6 +59,13 @@ class SentenceUpdateRequest(BaseModel):
 
 class CommentCreateRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=500)
+
+
+class SentenceAICommentRequest(BaseModel):
+    sentence: str = Field(..., min_length=1, max_length=500)
+    thoughts: Optional[str] = Field(None, max_length=300)
+    tags: List[str] = Field(default_factory=list)
+    book_id: Optional[int] = Field(None, ge=1)
 
 
 def to_relative_date_text(created_at: datetime) -> str:
@@ -93,6 +106,215 @@ def parse_hashtags(raw_hashtags: Optional[str]) -> List[str]:
     if not raw_hashtags:
         return []
     return [tag.strip() for tag in raw_hashtags.split(",") if tag.strip()]
+
+
+def _normalize_one_line(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    return cleaned
+
+
+def _extract_labeled_fields(raw_text: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    if not raw_text:
+        return None, None, None
+    pattern = re.compile(
+        r"감정\s*=\s*([^;\n]+)\s*;\s*주제\s*=\s*([^;\n]+)\s*;\s*코멘트\s*=\s*(.+)$",
+        re.IGNORECASE,
+    )
+    match = pattern.search(raw_text.strip())
+    if not match:
+        return None, None, None
+    emotion = _normalize_one_line(match.group(1))
+    topic = _normalize_one_line(match.group(2))
+    comment = _normalize_one_line(match.group(3))
+    return emotion or None, topic or None, comment or None
+
+
+def _pick_label_by_keywords(text: str, keyword_map: Dict[str, List[str]], default_label: str) -> str:
+    normalized = (text or "").lower()
+    best_label = default_label
+    best_score = 0
+    for label, keywords in keyword_map.items():
+        score = 0
+        for keyword in keywords:
+            if keyword in normalized:
+                score += 1
+        if score > best_score:
+            best_score = score
+            best_label = label
+    return best_label
+
+
+def _infer_sentence_emotion_label(text: str) -> str:
+    emotion_keywords: Dict[str, List[str]] = {
+        "위로": ["위로", "치유", "평온", "따뜻", "안정", "괜찮", "회복"],
+        "불안": ["불안", "초조", "걱정", "두렵", "막막", "긴장"],
+        "희망": ["희망", "용기", "가능", "해낼", "도전", "시작"],
+        "성찰": ["돌아보", "성찰", "깨달", "질문", "의미", "본질"],
+        "애정": ["사랑", "그리움", "애정", "엄마", "가족", "친구"],
+        "동기": ["성장", "목표", "습관", "실천", "집중", "성과"],
+    }
+    return _pick_label_by_keywords(text, emotion_keywords, "성찰")
+
+
+def _infer_sentence_topic_label(text: str, book: Optional[Book]) -> str:
+    topic_keywords: Dict[str, List[str]] = {
+        "관계": ["관계", "사람", "친구", "가족", "연인", "대화", "소통", "갈등"],
+        "성장": ["성장", "변화", "도전", "목표", "습관", "학습"],
+        "위로": ["힐링", "위로", "불안", "상처", "회복", "감정"],
+        "일과 삶": ["일", "업무", "커리어", "회사", "직장", "성과"],
+        "인생": ["삶", "인생", "시간", "존재", "의미", "선택"],
+    }
+    inferred = _pick_label_by_keywords(text, topic_keywords, "인생")
+    if inferred != "인생":
+        return inferred
+
+    theme = (book.theme or "").strip().lower() if book else ""
+    theme_map = {
+        "work": "일과 삶",
+        "growth": "성장",
+        "goals": "성장",
+        "healing": "위로",
+    }
+    return theme_map.get(theme, inferred)
+
+
+def _build_fallback_sentence_comment(emotion_label: str, topic_label: str, sentence_text: str) -> str:
+    core = _normalize_one_line(sentence_text.replace('"', "").strip())
+    if len(core) > 26:
+        core = f"{core[:26]}..."
+    templates: Dict[str, List[str]] = {
+        "위로": [
+            f"문장 전체가 차분하게 마음을 다독이는 결이라, 읽고 나면 숨이 조금 고르게 돼요.",
+            f"지친 감정을 눌러주기보다 천천히 받아내는 느낌이 강해서 위로의 결이 자연스럽게 남아요.",
+            f"'{core}'라는 표현이 급한 마음을 낮춰줘서, 하루 끝에 다시 펼치기 좋은 톤이에요.",
+        ],
+        "불안": [
+            f"불안의 결을 그대로 드러내서 오히려 지금 상태를 정확히 바라보게 해주는 문장이에요.",
+            f"감정을 숨기지 않고 정면으로 다뤄서, 막연한 초조함을 구체적인 생각으로 바꿔줘요.",
+            f"'{core}'의 긴장감이 현재 고민과 맞닿아 있어서 공감도가 높게 읽혀요.",
+        ],
+        "희망": [
+            f"단정하지 않으면서도 앞으로 나아갈 힘을 건네는 톤이라, 희망의 무게가 가볍고 좋아요.",
+            f"지금 자리에서 한 걸음만 움직여보게 만드는 문장이라 동력이 또렷하게 살아나요.",
+            f"'{core}'는 현실감 안에서 가능성을 말해줘서, 막연함보다 실행 쪽으로 마음이 기울어요.",
+        ],
+        "애정": [
+            f"관계의 온도를 섬세하게 건드리는 문장이라, 읽는 사람마다 자기 장면이 떠오를 것 같아요.",
+            f"가까운 사람과의 거리감을 다시 생각하게 만들어서, 짧지만 여운이 오래 남아요.",
+            f"'{core}'가 감정의 결을 과장 없이 보여줘서 오히려 더 진하게 다가와요.",
+        ],
+        "동기": [
+            f"다짐을 과하게 끌어올리기보다 방향을 또렷하게 잡아줘서 실천 연결이 쉬운 문장이에요.",
+            f"목표를 추상적으로 두지 않고 오늘 행동으로 내려오게 만드는 힘이 보여요.",
+            f"'{core}'는 읽고 끝나지 않고 바로 적용 포인트를 떠오르게 하는 타입이에요.",
+        ],
+        "성찰": [
+            f"짧은데도 생각의 속도를 늦추게 해서, 지금 나를 다시 점검하게 만드는 문장이에요.",
+            f"판단보다 질문을 남기는 결이 좋아서, 읽고 난 뒤에도 사유가 길게 이어져요.",
+            f"'{core}'는 결론을 밀어붙이지 않아 오히려 더 깊게 오래 남는 문장이에요.",
+        ],
+    }
+    candidates = templates.get(emotion_label) or templates.get("성찰", [])
+    if not candidates:
+        return _normalize_one_line(f"'{core}'는 감정과 주제를 균형 있게 건드려서 여운이 길게 남아요.")
+    seed = int(hashlib.md5(f"{emotion_label}|{topic_label}|{core}".encode("utf-8")).hexdigest()[:8], 16)
+    return _normalize_one_line(candidates[seed % len(candidates)])
+
+
+def _sanitize_ai_comment_line(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+    emotion, topic, comment = _extract_labeled_fields(raw_text)
+    if comment:
+        raw_text = comment
+
+    cleaned = _normalize_one_line(raw_text)
+    cleaned = re.sub(r"^(감정|주제|코멘트)\s*[:=]\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip(" \"'")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
+def _build_sentence_ai_analysis(
+    sentence_text: str,
+    thoughts: Optional[str],
+    tags: List[str],
+    book: Optional[Book],
+) -> dict:
+    normalized_sentence = _normalize_one_line(sentence_text)
+    normalized_thoughts = _normalize_one_line(thoughts or "")
+    normalized_tags = ",".join(sorted([tag.strip().lower() for tag in tags if tag.strip()]))
+    key_seed = (
+        f"{SENTENCE_AI_COMMENT_CACHE_VERSION}|"
+        f"{normalized_sentence}|{normalized_thoughts}|{normalized_tags}|"
+        f"{(book.title if book else '')}|{(book.theme if book else '')}|{(book.category if book else '')}"
+    )
+    cache_key = hashlib.md5(key_seed.encode("utf-8")).hexdigest()
+    now = datetime.utcnow()
+
+    cached = _sentence_ai_comment_cache.get(cache_key)
+    if cached:
+        expires_at, payload = cached
+        if expires_at > now:
+            return payload
+        _sentence_ai_comment_cache.pop(cache_key, None)
+
+    merged_text = " ".join(
+        part for part in [normalized_sentence, normalized_thoughts, " ".join(tags[:5])] if part
+    )
+    emotion_label = _infer_sentence_emotion_label(merged_text)
+    topic_label = _infer_sentence_topic_label(merged_text, book)
+
+    fallback_comment = _build_fallback_sentence_comment(
+        emotion_label=emotion_label,
+        topic_label=topic_label,
+        sentence_text=sentence_text,
+    )
+
+    prompt = (
+        "문장 SNS 글을 읽고 자연스러운 한국어 한 줄 코멘트를 작성해줘.\n"
+        "조건:\n"
+        "- 한 줄, 문장 길이는 자연스럽게 작성(잘라내지 말 것)\n"
+        "- 감정/주제 라벨(예: 감정=, 주제=) 사용 금지\n"
+        "- 고정 문구나 교과서 톤 말고, 사람이 말하듯 자연스럽게\n"
+        "- 문장을 그대로 반복 인용하지 말고 해석 중심으로 작성\n\n"
+        f"문장: {normalized_sentence}\n"
+        f"감상: {normalized_thoughts or '-'}\n"
+        f"태그: {', '.join(tags[:5]) if tags else '-'}\n"
+        f"도서: {(book.title if book else '-')}\n"
+        f"도서 테마: {(book.theme if book else '-')}\n"
+    )
+
+    ai_raw = ""
+    try:
+        ai_result = AIFeatureService.chat_with_user(
+            user_message=prompt,
+            profile_summary="sentence-analysis",
+            recent_dialogue="",
+            context_note="",
+        )
+        ai_raw = _normalize_one_line(str(ai_result.get("reply") or ""))
+    except Exception:
+        ai_raw = ""
+
+    parsed_emotion, parsed_topic, parsed_comment = _extract_labeled_fields(ai_raw)
+    resolved_emotion = parsed_emotion or emotion_label
+    resolved_topic = parsed_topic or topic_label
+
+    ai_comment = _sanitize_ai_comment_line(parsed_comment or ai_raw)
+    if len(ai_comment) < 10:
+        ai_comment = fallback_comment
+    resolved_comment = ai_comment
+
+    payload = {
+        "title": "AI Comment",
+        "description": resolved_comment,
+        "emotion_label": resolved_emotion,
+        "topic_label": resolved_topic,
+        "comment": resolved_comment,
+    }
+    _sentence_ai_comment_cache[cache_key] = (now + SENTENCE_AI_COMMENT_CACHE_TTL, payload)
+    return payload
 
 
 def serialize_comment_item(comment: SentenceComment, request: Request, current_user_id: int):
@@ -274,13 +496,45 @@ def get_sentence_detail(
         )
         related_rows.extend(extra_rows)
 
+    item_payload = serialize_sentence_item(post, post.book, post.user, request)
+    item_payload["ai_analysis"] = _build_sentence_ai_analysis(
+        sentence_text=post.sentence_text or "",
+        thoughts=post.thoughts,
+        tags=parse_hashtags(post.hashtags),
+        book=post.book,
+    )
+
     return {
         "success": True,
         "data": {
-            "item": serialize_sentence_item(post, post.book, post.user, request),
+            "item": item_payload,
             "related": [serialize_sentence_item(row, row.book, row.user, request) for row in related_rows],
             "is_mine": bool(current_user.id == post.user_id),
         },
+    }
+
+
+@router.post("/ai-comment")
+def generate_sentence_ai_comment(
+    payload: SentenceAICommentRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """문장 작성 중 감정/주제 분류 한 줄 AI 코멘트 생성"""
+    book = None
+    if payload.book_id:
+        book = db.query(Book).filter(Book.id == payload.book_id).first()
+
+    analysis = _build_sentence_ai_analysis(
+        sentence_text=payload.sentence,
+        thoughts=payload.thoughts,
+        tags=normalize_hashtags(payload.tags),
+        book=book,
+    )
+
+    return {
+        "success": True,
+        "data": analysis,
     }
 
 

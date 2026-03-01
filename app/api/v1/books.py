@@ -5,14 +5,20 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, desc
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 from app.core.database import get_db
+from app.core.dependencies import get_current_user
 from app.models.book import Book
+from app.models.curator_pick_snapshot import CuratorPickSnapshot
+from app.models.user import User
 from app.services.book_service import BookService
+from app.services.ai_feature_service import AIFeatureService
 from app.schemas.compare import BookCompareRequest
 from datetime import datetime, timedelta, date
 import re
+import json
+import random
 from app.core.config import settings, curator_service
 from app.models.category import Category
 
@@ -23,9 +29,9 @@ from pathlib import Path
 # AI curator 경로 설정 및 import
 CURATOR_AI_AVAILABLE = False
 try:
-    # AI/ai/curator 경로
+    # AI/curator 경로
     backend_root = Path(__file__).resolve().parent.parent.parent.parent
-    ai_curator_path = backend_root.parent / "AI" / "ai" / "curator"
+    ai_curator_path = backend_root.parent / "AI" / "curator"
 
     print(f"🔍 AI Curator 경로: {ai_curator_path}")
     print(f"🔍 경로 존재: {ai_curator_path.exists()}")
@@ -60,6 +66,8 @@ ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 # 기본 이미지 URL
 DEFAULT_IMAGE = "https://via.placeholder.com/150x220/e0e0e0/999999?text=No+Image"
 UNKNOWN_AUTHOR = "저자 미상"
+CURATOR_PICK_CACHE_HOURS = 6
+CURATOR_PICK_MIN_CANDIDATE_SIZE = 48
 
 # 카테고리 텍스트(books.category) 보정용 동의어 매핑
 CATEGORY_TEXT_ALIASES = {
@@ -84,6 +92,118 @@ CATEGORY_TEXT_ALIASES = {
 }
 
 
+def _build_curator_cache_key(limit: int) -> str:
+    return f"curator_picks:limit:{limit}"
+
+
+def _serialize_curator_book(book: Book) -> dict:
+    return {
+        "id": book.id,
+        "title": book.title,
+        "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
+        "publisher": (book.publisher or "").replace("^", ", "),
+        "price": book.price,
+        "cover_image": book.cover_image,
+        "theme": book.theme,
+        "category": book.category,
+        "description": book.description,
+    }
+
+
+def _load_curator_candidate_books(db: Session, limit: int) -> List[Book]:
+    candidate_limit = max(CURATOR_PICK_MIN_CANDIDATE_SIZE, limit * 16)
+    candidates = (
+        db.query(Book)
+        .filter(Book.title.isnot(None))
+        .order_by(
+            desc(Book.is_popular),
+            desc(Book.rating),
+            desc(Book.review_count),
+            desc(Book.click_count),
+            desc(Book.id),
+        )
+        .limit(candidate_limit)
+        .all()
+    )
+
+    # 데이터가 적은 환경에서는 랜덤 보강으로 후보 다양성 유지
+    if len(candidates) < candidate_limit:
+        shortfall = candidate_limit - len(candidates)
+        existing_ids = {book.id for book in candidates}
+        random_query = db.query(Book).filter(Book.title.isnot(None))
+        if existing_ids:
+            random_query = random_query.filter(~Book.id.in_(existing_ids))
+        random_books = random_query.order_by(func.random()).limit(shortfall).all()
+        candidates.extend(random_books)
+
+    unique: Dict[int, Book] = {}
+    for book in candidates:
+        unique.setdefault(book.id, book)
+    return list(unique.values())
+
+
+def _generate_curator_pick_payload(db: Session, limit: int) -> Dict[str, Any]:
+    candidates = _load_curator_candidate_books(db=db, limit=limit)
+    if not candidates:
+        return {
+            "data": [],
+            "selection_ai_provider": "fallback",
+            "selection_ai_model": "rule-based",
+        }
+
+    selection_message = (
+        "추천 페이지 서포터즈 추천 도서를 선정해줘. "
+        "다양한 독서 취향을 고려해 테마 편향 없이 균형 있게 고르고, "
+        "대중성·완성도·화제성을 함께 반영해줘."
+    )
+    selection_result = AIFeatureService.recommend_books(
+        message=selection_message,
+        profile_summary="공용 추천 슬롯(개인 맞춤 아님)",
+        candidate_books=candidates,
+        top_k=limit,
+    )
+    selected_books = list(selection_result.get("books") or [])
+    reason_map = dict(selection_result.get("reasons") or {})
+
+    if len(selected_books) < limit:
+        used_ids = {book.id for book in selected_books}
+        for book in candidates:
+            if book.id in used_ids:
+                continue
+            selected_books.append(book)
+            used_ids.add(book.id)
+            if len(selected_books) >= limit:
+                break
+
+    selected_books = selected_books[:limit]
+    books_data = [_serialize_curator_book(book) for book in selected_books]
+
+    curator_recommendations = AIFeatureService.generate_curator_comments(books_data)
+    if len(curator_recommendations) != len(books_data):
+        curator_recommendations = curator_service.generate_comments_for_books(books_data)
+
+    if len(curator_recommendations) != len(books_data):
+        raise ValueError("curator recommendation size mismatch")
+
+    response_data: List[dict] = []
+    for book_data, curator_rec in zip(books_data, curator_recommendations):
+        combined_data = {
+            **book_data,
+            "curator_name": curator_rec["curator_name"],
+            "curator_specialty": curator_rec["curator_specialty"],
+            "curator_avatar": curator_rec["curator_avatar"],
+            "curator_comment": curator_rec["comment"],
+            "selection_reason": reason_map.get(book_data["id"], ""),
+        }
+        response_data.append(combined_data)
+
+    return {
+        "data": response_data,
+        "selection_ai_provider": selection_result.get("provider", "fallback"),
+        "selection_ai_model": selection_result.get("model", "rule-based"),
+    }
+
+
 def serialize_book_summary(book: Book) -> dict:
     """Book 모델을 요약 형태로 변환 (목록용)"""
     return {
@@ -96,6 +216,7 @@ def serialize_book_summary(book: Book) -> dict:
         "price": book.price,
         "rating": book.rating,
         "theme": book.theme,
+        "category": book.category,
     }
 
 
@@ -381,8 +502,6 @@ def get_popular_books(
         book_data = serialize_book_summary(book)
         book_data["ranking"] = index
 
-        import random
-
         if index == 1:
             book_data["ranking_change"] = random.choice([0, 1, 2, 3])
         elif index <= 3:
@@ -457,76 +576,73 @@ def get_theme_books(
 
 @router.get("/curator-picks")
 async def get_curator_picks(
-    limit: int = Query(3, ge=1, le=10), db: Session = Depends(get_db)
+    limit: int = Query(3, ge=1, le=10),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """큐레이터 추천 도서 (AI 멘트 포함)"""
+    """큐레이터 추천 도서 (6시간 캐시 + AI 도서 선택 + AI 멘트)"""
     try:
-        from app.core.config import curator_service
+        cache_key = _build_curator_cache_key(limit)
+        now = datetime.utcnow()
 
-        # 1. DB에서 테마별로 책 가져오기
-        themes = ["work", "healing", "growth", "goals"]
-        books_per_theme = (limit // len(themes)) + 1
-
-        all_books = []
-        for theme in themes:
-            theme_books = (
-                db.query(Book)
-                .filter(Book.theme == theme)
-                .order_by(func.random())
-                .limit(books_per_theme)
-                .all()
-            )
-            all_books.extend(theme_books)
-
-        # 2. limit 만큼만 랜덤 선택
-        import random
-
-        random.shuffle(all_books)
-        selected_books = all_books[:limit]
-
-        if not selected_books:
-            return {"success": True, "data": []}
-
-        # 3. 도서 정보를 딕셔너리로 변환
-        books_data = [
-            {
-                "id": book.id,
-                "title": book.title,
-                "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
-                "publisher": book.publisher,
-                "price": book.price,
-                "cover_image": book.cover_image,
-                "theme": book.theme,
-                "description": book.description,
-            }
-            for book in selected_books
-        ]
-
-        print(f"📚 선택된 책: {[b['title'] for b in books_data]}")
-
-        # 4. AI가 책을 분석하고 큐레이터 지정 + 멘트 생성
-        curator_recommendations = curator_service.generate_comments_for_books(
-            books_data
+        snapshot = (
+            db.query(CuratorPickSnapshot)
+            .filter(CuratorPickSnapshot.cache_key == cache_key)
+            .first()
         )
 
-        # 5. 응답 데이터 구성
-        response_data = []
-        for book_data, curator_rec in zip(books_data, curator_recommendations):
-            combined_data = {
-                **book_data,
-                "curator_name": curator_rec["curator_name"],
-                "curator_specialty": curator_rec["curator_specialty"],
-                "curator_avatar": curator_rec["curator_avatar"],
-                "curator_comment": curator_rec["comment"],
-            }
-            response_data.append(combined_data)
+        if snapshot and snapshot.expires_at and snapshot.expires_at > now:
+            try:
+                cached_data = json.loads(snapshot.payload_json or "[]")
+                if isinstance(cached_data, list):
+                    return {
+                        "success": True,
+                        "cached": True,
+                        "refreshed_at": snapshot.generated_at.isoformat() if snapshot.generated_at else None,
+                        "cache_expires_at": snapshot.expires_at.isoformat(),
+                        "selection_ai_provider": snapshot.ai_provider,
+                        "selection_ai_model": snapshot.ai_model,
+                        "data": cached_data,
+                    }
+            except json.JSONDecodeError:
+                pass
 
-            # 로그 출력
-            print(f"✅ {book_data['title']}")
-            print(f"   큐레이터: {curator_rec['curator_name']}")
-            print(f"   멘트: {curator_rec['comment'][:50]}...")
+        generated = _generate_curator_pick_payload(db=db, limit=limit)
+        payload_data = generated.get("data", [])
+        ai_provider = generated.get("selection_ai_provider")
+        ai_model = generated.get("selection_ai_model")
+        expires_at = now + timedelta(hours=CURATOR_PICK_CACHE_HOURS)
 
-        return {"success": True, "data": response_data}
+        if snapshot is None:
+            snapshot = CuratorPickSnapshot(
+                cache_key=cache_key,
+                limit=limit,
+                payload_json=json.dumps(payload_data, ensure_ascii=False),
+                ai_provider=ai_provider,
+                ai_model=ai_model,
+                generated_at=now,
+                expires_at=expires_at,
+            )
+            db.add(snapshot)
+        else:
+            snapshot.limit = limit
+            snapshot.payload_json = json.dumps(payload_data, ensure_ascii=False)
+            snapshot.ai_provider = ai_provider
+            snapshot.ai_model = ai_model
+            snapshot.generated_at = now
+            snapshot.expires_at = expires_at
+
+        db.commit()
+
+        return {
+            "success": True,
+            "cached": False,
+            "refreshed_at": now.isoformat(),
+            "cache_expires_at": expires_at.isoformat(),
+            "selection_ai_provider": ai_provider,
+            "selection_ai_model": ai_model,
+            "data": payload_data,
+        }
 
     except Exception as e:
         print(f"❌ 큐레이터 추천 로드 실패: {e}")

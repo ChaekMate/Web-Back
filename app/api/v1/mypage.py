@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.auth import get_current_user
 from app.core.database import get_db
 from app.models.book import Book
+from app.models.book_review import BookReview
 from app.models.mypage_profile import MyPageProfile
 from app.models.mypage_setting import MyPageSetting
 from app.models.recommendation_history import RecommendationHistory
@@ -94,35 +95,29 @@ def to_public_image_url(request: Request, avatar_url: str) -> str:
     return normalized
 
 
-def build_review_items(db: Session, history_rows: List[RecommendationHistory]) -> List[Dict[str, Any]]:
-    first_book_ids: List[int] = []
-    for row in history_rows:
-        if not row.recommended_book_ids:
-            continue
-        first_id = (row.recommended_book_ids.split(",")[0] or "").strip()
-        if first_id.isdigit():
-            first_book_ids.append(int(first_id))
-
-    books = db.query(Book).filter(Book.id.in_(first_book_ids)).all() if first_book_ids else []
+def build_review_items(db: Session, review_rows: List[BookReview]) -> List[Dict[str, Any]]:
+    book_ids = [row.book_id for row in review_rows if row.book_id]
+    books = db.query(Book).filter(Book.id.in_(book_ids)).all() if book_ids else []
     book_map = {book.id: book for book in books}
 
     review_items: List[Dict[str, Any]] = []
-    for row in history_rows:
-        theme = row.theme or "growth"
-        first_book = None
-        if row.recommended_book_ids:
-            first_id = (row.recommended_book_ids.split(",")[0] or "").strip()
-            if first_id.isdigit():
-                first_book = book_map.get(int(first_id))
+    for row in review_rows:
+        book = book_map.get(row.book_id)
+        rating = int(row.rating or 0)
+        rating_badge = f"별점 {rating}점" if rating > 0 else "리뷰"
+        title = (row.title or "").strip()
+        content = (row.content or "").strip()
+        summary_source = content or title
 
         review_items.append(
             {
                 "id": row.id,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
-                "message": row.user_message,
-                "summary": row.ai_response[:220] if row.ai_response else "",
-                "theme": theme,
-                "book": serialize_book(first_book) if first_book else None,
+                "message": title,
+                "summary": summary_source[:220] if summary_source else "",
+                "theme": rating_badge,
+                "rating": rating,
+                "book": serialize_book(book) if book else None,
             }
         )
 
@@ -254,22 +249,30 @@ def get_mypage_overview(
     followers_total = db.query(UserFollow).filter(UserFollow.following_id == current_user.id).count()
     following_total = db.query(UserFollow).filter(UserFollow.follower_id == current_user.id).count()
 
+    review_rows = (
+        db.query(BookReview)
+        .filter(BookReview.user_id == current_user.id)
+        .order_by(BookReview.created_at.desc(), BookReview.id.desc())
+        .limit(12)
+        .all()
+    )
+    reviews_total = (
+        db.query(BookReview)
+        .filter(BookReview.user_id == current_user.id)
+        .count()
+    )
+
+    review_items = build_review_items(db, review_rows)
+    record_items = build_sns_activity_records(db, current_user.id, 20)
+    theme_counter = Counter()
+
     history_rows = (
         db.query(RecommendationHistory)
         .filter(RecommendationHistory.user_id == current_user.id)
         .order_by(RecommendationHistory.created_at.desc())
-        .limit(12)
+        .limit(30)
         .all()
     )
-    history_total = (
-        db.query(RecommendationHistory)
-        .filter(RecommendationHistory.user_id == current_user.id)
-        .count()
-    )
-
-    review_items = build_review_items(db, history_rows)
-    record_items = build_sns_activity_records(db, current_user.id, 20)
-    theme_counter = Counter()
 
     for row in history_rows:
         theme = row.theme or "growth"
@@ -309,7 +312,7 @@ def get_mypage_overview(
             },
             "stats": {
                 "followers": followers_total,
-                "reviews": history_total,
+                "reviews": reviews_total,
                 "wishlist": wishlist_total,
                 "following": following_total,
             },
@@ -338,14 +341,14 @@ def get_mypage_reviews(
 ):
     offset = (page - 1) * limit
     total = (
-        db.query(RecommendationHistory)
-        .filter(RecommendationHistory.user_id == current_user.id)
+        db.query(BookReview)
+        .filter(BookReview.user_id == current_user.id)
         .count()
     )
-    histories = (
-        db.query(RecommendationHistory)
-        .filter(RecommendationHistory.user_id == current_user.id)
-        .order_by(RecommendationHistory.created_at.desc())
+    reviews = (
+        db.query(BookReview)
+        .filter(BookReview.user_id == current_user.id)
+        .order_by(BookReview.created_at.desc(), BookReview.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -355,7 +358,7 @@ def get_mypage_reviews(
     return {
         "success": True,
         "data": {
-            "items": build_review_items(db, histories),
+            "items": build_review_items(db, reviews),
             "pagination": {
                 "page": page,
                 "limit": limit,

@@ -23,6 +23,13 @@ from app.schemas.personalization import (
     PersonalizedCompareRequest,
     PersonalizedCompareResponse,
     PersonalizedBookFit,
+    BookDiscussionRequest,
+    BookDiscussionResponse,
+    DiscussionHistoryBook,
+    DiscussionHistoryTurn,
+    DiscussionHistoryItem,
+    DiscussionHistoryListResponse,
+    DiscussionHistoryDetailResponse,
 )
 
 __all__ = [
@@ -49,4 +56,11 @@ __all__ = [
     "PersonalizedCompareRequest",
     "PersonalizedCompareResponse",
     "PersonalizedBookFit",
+    "BookDiscussionRequest",
+    "BookDiscussionResponse",
+    "DiscussionHistoryBook",
+    "DiscussionHistoryTurn",
+    "DiscussionHistoryItem",
+    "DiscussionHistoryListResponse",
+    "DiscussionHistoryDetailResponse",
 ]

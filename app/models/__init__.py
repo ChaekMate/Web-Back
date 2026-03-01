@@ -15,6 +15,9 @@ from app.models.user_follow import UserFollow
 from app.models.book_review import BookReview
 from app.models.book_review_helpful_vote import BookReviewHelpfulVote
 from app.models.user_taste_profile import UserTasteProfile
+from app.models.ai_discussion_session import AIDiscussionSession
+from app.models.curator_pick_snapshot import CuratorPickSnapshot
+from app.models.recommendation_failure_case import RecommendationFailureCase
 
 __all__ = [
     "User",
@@ -34,4 +37,7 @@ __all__ = [
     "BookReview",
     "BookReviewHelpfulVote",
     "UserTasteProfile",
+    "AIDiscussionSession",
+    "CuratorPickSnapshot",
+    "RecommendationFailureCase",
 ]

@@ -2,10 +2,27 @@
 도서 모델
 """
 
+import re
+
 from sqlalchemy import Column, Integer, String, Float, Boolean, Date, Text, TIMESTAMP, ForeignKey
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from sqlalchemy.sql import func
 from app.core.database import Base
+
+
+_AUTHOR_SEPARATOR_PATTERN = re.compile(r"\s*\^\s*")
+_MULTI_COMMA_PATTERN = re.compile(r"(,\s*){2,}")
+
+
+def normalize_author_separators(author: str) -> str:
+    """여러 저자 구분자를 ', ' 형식으로 통일한다."""
+    if not author:
+        return ""
+
+    normalized = _AUTHOR_SEPARATOR_PATTERN.sub(", ", author.strip())
+    normalized = re.sub(r"\s*,\s*", ", ", normalized)
+    normalized = _MULTI_COMMA_PATTERN.sub(", ", normalized)
+    return normalized.strip(" ,")
 
 
 class Book(Base):
@@ -48,6 +65,11 @@ class Book(Base):
     
     # Relationships
     category_rel = relationship("Category", back_populates="books")
+
+    @validates("author")
+    def _normalize_author(self, key, value):
+        normalized = normalize_author_separators(value or "")
+        return normalized or (value or "")
     
     def __repr__(self):
         return f"<Book(id={self.id}, title='{self.title}', author='{self.author}')>"

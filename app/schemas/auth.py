@@ -22,6 +22,11 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class RefreshTokenRequest(BaseModel):
+    """리프레시 토큰 갱신 요청"""
+    refresh_token: str
+
+
 class UserResponse(BaseModel):
     """사용자 응답"""
     id: int

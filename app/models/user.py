@@ -28,6 +28,7 @@ class User(Base):
 
     # Relationship
     recommendation_histories = relationship("RecommendationHistory", back_populates="user")
+    recommendation_failure_cases = relationship("RecommendationFailureCase", back_populates="user")
     wishlists = relationship("Wishlist", back_populates="user", cascade="all, delete-orphan")
     mypage_setting = relationship(
         "MyPageSetting", back_populates="user", uselist=False, cascade="all, delete-orphan"

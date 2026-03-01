@@ -36,6 +36,7 @@ class RecommendedBookResponse(BaseModel):
     rating: float
     theme: str
     reason: str = Field(..., description="추천 이유")
+    match_score: Optional[float] = Field(default=None, description="개인화 적합도 점수(0~100)")
 
 
 class RecommendationResponse(BaseModel):
@@ -43,6 +44,10 @@ class RecommendationResponse(BaseModel):
     success: bool
     message: str = Field(..., description="AI 응답 메시지")
     books: List[RecommendedBookResponse]
+    ai_provider: Optional[str] = Field(default=None, description="응답 생성 AI 제공자")
+    ai_model: Optional[str] = Field(default=None, description="응답 생성 AI 모델")
+    fallback_applied: bool = Field(default=False, description="AI 응답 실패로 폴백 추천이 적용되었는지 여부")
+    fallback_reason: Optional[str] = Field(default=None, description="폴백이 적용된 경우 원인 코드")
     
     class Config:
         json_schema_extra = {
