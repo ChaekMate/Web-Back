@@ -20,6 +20,7 @@ from app.schemas.auth import (
     SignupRequest,
     SignupResponse,
     LoginRequest,
+    RefreshTokenRequest,
     TokenResponse,
     UserResponse,
 )
@@ -73,6 +74,13 @@ def decode_social_complete_token(token: str) -> dict:
         )
 
     return payload
+
+
+def _normalize_bearer_token(raw_token: str) -> str:
+    token = (raw_token or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
 
 
 # ==================== 기존 엔드포인트 ====================
@@ -140,6 +148,58 @@ def login(request: LoginRequest, db: Session = Depends(get_db)):
         )
 
     # JWT 토큰 생성
+    access_token = create_access_token(data={"sub": user.email})
+    refresh_token = create_refresh_token(data={"sub": user.email})
+
+    return TokenResponse(
+        success=True,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+    )
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh_access_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
+    """
+    리프레시 토큰으로 액세스 토큰 재발급
+    """
+    raw_refresh_token = _normalize_bearer_token(request.refresh_token)
+    if not raw_refresh_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token is required",
+        )
+
+    try:
+        payload = jwt.decode(raw_refresh_token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    token_type = str(payload.get("token_type") or payload.get("type") or "").strip().lower()
+    if token_type and token_type not in {"refresh"}:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token type for refresh",
+        )
+
+    email = payload.get("sub")
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token payload",
+        )
+
+    user = AuthService.get_user_by_email(db, str(email))
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive",
+        )
+
     access_token = create_access_token(data={"sub": user.email})
     refresh_token = create_refresh_token(data={"sub": user.email})
 
