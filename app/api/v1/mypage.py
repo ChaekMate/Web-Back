@@ -20,6 +20,10 @@ from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
 from app.models.wishlist import Wishlist
+from app.services.personalization_consent_service import (
+    PersonalizationConsentService,
+    CONSENT_AGREED,
+)
 
 router = APIRouter()
 
@@ -234,6 +238,11 @@ def get_mypage_overview(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    consent_row = PersonalizationConsentService.get_or_create(db, current_user.id)
+    consent_status = (consent_row.consent_status or "pending").strip().lower()
+    if consent_status not in {"pending", "agreed", "declined"}:
+        consent_status = "pending"
+
     user_settings = get_or_create_user_settings(db, current_user.id)
     user_profile = get_or_create_user_profile(db, current_user.id)
 
@@ -322,6 +331,13 @@ def get_mypage_overview(
             "analysis": {
                 "theme_distribution": theme_distribution,
                 "note": "독서 성향 분석은 추천 히스토리를 기반으로 계산됩니다.",
+            },
+            "personalization_consent": {
+                "status": consent_status,
+                "can_use_personalization": consent_status == CONSENT_AGREED,
+                "consented_at": consent_row.consented_at.isoformat() if consent_row.consented_at else None,
+                "declined_at": consent_row.declined_at.isoformat() if consent_row.declined_at else None,
+                "updated_at": consent_row.updated_at.isoformat() if consent_row.updated_at else None,
             },
             "settings": {
                 "email_notice": user_settings.email_notice,

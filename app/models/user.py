@@ -39,3 +39,6 @@ class User(Base):
     taste_profile = relationship(
         "UserTasteProfile", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
+    personalization_consent = relationship(
+        "UserPersonalizationConsent", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )

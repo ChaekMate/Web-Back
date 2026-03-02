@@ -16,6 +16,7 @@ from app.models.user import User
 from app.services.book_service import BookService
 from app.services.ai_feature_service import AIFeatureService
 from app.services.personalization_service import PersonalizationService
+from app.services.personalization_consent_service import PersonalizationConsentService
 from app.schemas.compare import BookCompareRequest
 from datetime import datetime, timedelta, date
 import re
@@ -1161,7 +1162,8 @@ def get_book_detail(
     book_data["match_score"] = None
 
     if current_user:
-        profile = PersonalizationService.get_profile(db, current_user.id)
+        can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+        profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
         if profile:
             fit_result = PersonalizationService.score_book_fit(profile, book)
             book_data["match_score"] = fit_result.get("fit_score")

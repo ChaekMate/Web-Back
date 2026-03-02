@@ -17,6 +17,10 @@ from app.models.book import Book
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.services.recommendation_service import RecommendationService
 from app.services.personalization_service import PersonalizationService
+from app.services.personalization_consent_service import (
+    PersonalizationConsentService,
+    CONSENT_AGREED,
+)
 from app.services.ai_feature_service import AIFeatureService
 from app.schemas.recommendation import (
     RecommendationRequest,
@@ -28,6 +32,8 @@ from app.schemas.personalization import (
     TasteProfileAnalyzeRequest,
     TasteProfileAnalyzeResponse,
     TasteProfileData,
+    PersonalizationConsentUpdateRequest,
+    PersonalizationConsentStatusResponse,
     PersonalizedCompareRequest,
     PersonalizedCompareResponse,
     PersonalizedBookFit,
@@ -283,6 +289,20 @@ def _safe_load_list_json(raw: str) -> list:
     return loaded if isinstance(loaded, list) else []
 
 
+def _to_consent_response(current_status_row) -> PersonalizationConsentStatusResponse:
+    status = (current_status_row.consent_status or "pending").strip().lower()
+    if status not in {"pending", "agreed", "declined"}:
+        status = "pending"
+    return PersonalizationConsentStatusResponse(
+        success=True,
+        status=status,  # type: ignore[arg-type]
+        can_use_personalization=status == CONSENT_AGREED,
+        consented_at=current_status_row.consented_at.isoformat() if current_status_row.consented_at else None,
+        declined_at=current_status_row.declined_at.isoformat() if current_status_row.declined_at else None,
+        updated_at=current_status_row.updated_at.isoformat() if current_status_row.updated_at else None,
+    )
+
+
 def _build_discussion_history_item(
     session_row: AIDiscussionSession,
     book_map: dict[int, Book],
@@ -319,6 +339,32 @@ def _build_discussion_history_item(
     )
 
 
+@router.get("/personalization-consent/me", response_model=PersonalizationConsentStatusResponse)
+def get_personalization_consent_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = PersonalizationConsentService.get_or_create(db, current_user.id)
+    return _to_consent_response(row)
+
+
+@router.put("/personalization-consent", response_model=PersonalizationConsentStatusResponse)
+def update_personalization_consent_status(
+    request: PersonalizationConsentUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        row = PersonalizationConsentService.update_status(
+            db=db,
+            user_id=current_user.id,
+            status=request.status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _to_consent_response(row)
+
+
 @router.post("/chat", response_model=RecommendationResponse)
 def chat_recommendation(
     request: RecommendationRequest,
@@ -327,7 +373,8 @@ def chat_recommendation(
 ):
     """AI 추천 채팅 (로그인 필수)"""
 
-    profile = PersonalizationService.get_profile(db, current_user.id)
+    can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+    profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
     intent = RecommendationService.classify_user_intent(request.message)
 
@@ -584,7 +631,8 @@ def get_home_personalized_books(
     current_user: User = Depends(get_current_user),
 ):
     """추천 페이지 상단 개인화 AI 추천 도서 조회."""
-    profile = PersonalizationService.get_profile(db, current_user.id)
+    can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+    profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
     cache_key = _build_home_personalized_cache_key(current_user.id, limit, profile)
     cached_response = _get_cached_home_personalized_response(cache_key)
@@ -819,6 +867,7 @@ def analyze_taste_profile(
     current_user: User = Depends(get_current_user)
 ):
     """사용자 독서 성향 분석 및 저장"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     try:
         profile, missing_ids = PersonalizationService.analyze_and_save_profile(
             db=db,
@@ -848,6 +897,7 @@ def get_my_taste_profile(
     current_user: User = Depends(get_current_user)
 ):
     """현재 사용자 독서 성향 프로파일 조회"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     profile = PersonalizationService.get_profile(db, current_user.id)
     if not profile:
         raise HTTPException(
@@ -864,6 +914,7 @@ def compare_books_personalized(
     current_user: User = Depends(get_current_user)
 ):
     """사용자 성향 기반 도서 비교"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     try:
         result = PersonalizationService.compare_books_for_user(
             db=db,
