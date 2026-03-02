@@ -16,6 +16,7 @@ from app.models.user import User
 from app.services.book_service import BookService
 from app.services.ai_feature_service import AIFeatureService
 from app.services.personalization_service import PersonalizationService
+from app.services.personalization_consent_service import PersonalizationConsentService
 from app.schemas.compare import BookCompareRequest
 from datetime import datetime, timedelta, date
 import re
@@ -579,6 +580,7 @@ def get_theme_books(
 @router.get("/curator-picks")
 async def get_curator_picks(
     limit: int = Query(3, ge=1, le=10),
+    refresh: bool = Query(default=False, description="true면 캐시를 무시하고 AI 추천을 재생성합니다."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -593,15 +595,17 @@ async def get_curator_picks(
             .first()
         )
 
-        if snapshot and snapshot.expires_at and snapshot.expires_at > now:
+        if snapshot and not refresh:
             try:
                 cached_data = json.loads(snapshot.payload_json or "[]")
                 if isinstance(cached_data, list):
+                    is_fresh = bool(snapshot.expires_at and snapshot.expires_at > now)
                     return {
                         "success": True,
                         "cached": True,
+                        "cache_fresh": is_fresh,
                         "refreshed_at": snapshot.generated_at.isoformat() if snapshot.generated_at else None,
-                        "cache_expires_at": snapshot.expires_at.isoformat(),
+                        "cache_expires_at": snapshot.expires_at.isoformat() if snapshot.expires_at else None,
                         "selection_ai_provider": snapshot.ai_provider,
                         "selection_ai_model": snapshot.ai_model,
                         "data": cached_data,
@@ -1161,7 +1165,8 @@ def get_book_detail(
     book_data["match_score"] = None
 
     if current_user:
-        profile = PersonalizationService.get_profile(db, current_user.id)
+        can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+        profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
         if profile:
             fit_result = PersonalizationService.score_book_fit(profile, book)
             book_data["match_score"] = fit_result.get("fit_score")

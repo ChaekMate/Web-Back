@@ -17,6 +17,10 @@ from app.models.book import Book
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.services.recommendation_service import RecommendationService
 from app.services.personalization_service import PersonalizationService
+from app.services.personalization_consent_service import (
+    PersonalizationConsentService,
+    CONSENT_AGREED,
+)
 from app.services.ai_feature_service import AIFeatureService
 from app.schemas.recommendation import (
     RecommendationRequest,
@@ -28,6 +32,8 @@ from app.schemas.personalization import (
     TasteProfileAnalyzeRequest,
     TasteProfileAnalyzeResponse,
     TasteProfileData,
+    PersonalizationConsentUpdateRequest,
+    PersonalizationConsentStatusResponse,
     PersonalizedCompareRequest,
     PersonalizedCompareResponse,
     PersonalizedBookFit,
@@ -42,8 +48,12 @@ from app.schemas.personalization import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-HOME_PERSONALIZED_CACHE_TTL = timedelta(minutes=8)
-_home_personalized_cache: dict[str, tuple[datetime, RecommendationResponse]] = {}
+HOME_PERSONALIZED_CACHE_TTL = timedelta(minutes=20)
+HOME_PERSONALIZED_CACHE_STALE_TTL = timedelta(hours=6)
+_home_personalized_cache: dict[str, tuple[datetime, datetime, RecommendationResponse]] = {}
+HOME_PERSONALIZED_RECENT_TTL = timedelta(days=1)
+HOME_PERSONALIZED_RECENT_MAX_IDS = 24
+_home_personalized_recent_ids: dict[str, tuple[datetime, list[int]]] = {}
 
 
 def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str:
@@ -59,28 +69,70 @@ def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str
     return f"user={user_id}|limit={limit}|{profile_sig}"
 
 
-def _get_cached_home_personalized_response(cache_key: str) -> RecommendationResponse | None:
+def _get_cached_home_personalized_response(
+    cache_key: str,
+    allow_stale: bool = False,
+) -> RecommendationResponse | None:
     cached = _home_personalized_cache.get(cache_key)
     if not cached:
         return None
 
-    expires_at, response = cached
-    if datetime.utcnow() >= expires_at:
+    fresh_until, stale_until, response = cached
+    now = datetime.utcnow()
+    if now >= stale_until:
         _home_personalized_cache.pop(cache_key, None)
         return None
-    return response
+    if allow_stale:
+        return response
+    if now < fresh_until:
+        return response
+    return None
 
 
 def _set_cached_home_personalized_response(cache_key: str, response: RecommendationResponse) -> None:
     if len(_home_personalized_cache) > 256:
         now = datetime.utcnow()
-        expired_keys = [key for key, (expires_at, _) in _home_personalized_cache.items() if expires_at <= now]
+        expired_keys = [key for key, (_, stale_until, _) in _home_personalized_cache.items() if stale_until <= now]
         for key in expired_keys:
             _home_personalized_cache.pop(key, None)
         if len(_home_personalized_cache) > 256:
             _home_personalized_cache.clear()
 
-    _home_personalized_cache[cache_key] = (datetime.utcnow() + HOME_PERSONALIZED_CACHE_TTL, response)
+    now = datetime.utcnow()
+    _home_personalized_cache[cache_key] = (
+        now + HOME_PERSONALIZED_CACHE_TTL,
+        now + HOME_PERSONALIZED_CACHE_STALE_TTL,
+        response,
+    )
+
+
+def _get_recent_home_personalized_ids(cache_key: str) -> list[int]:
+    entry = _home_personalized_recent_ids.get(cache_key)
+    if not entry:
+        return []
+
+    expires_at, ids = entry
+    if datetime.utcnow() >= expires_at:
+        _home_personalized_recent_ids.pop(cache_key, None)
+        return []
+
+    return [int(book_id) for book_id in ids if isinstance(book_id, int) or str(book_id).isdigit()]
+
+
+def _set_recent_home_personalized_ids(cache_key: str, selected_ids: list[int]) -> None:
+    current_ids = _get_recent_home_personalized_ids(cache_key)
+    merged: list[int] = []
+    for book_id in selected_ids + current_ids:
+        if book_id in merged:
+            continue
+        merged.append(int(book_id))
+        if len(merged) >= HOME_PERSONALIZED_RECENT_MAX_IDS:
+            break
+
+    _home_personalized_recent_ids[cache_key] = (
+        datetime.utcnow() + HOME_PERSONALIZED_RECENT_TTL,
+        merged,
+    )
 
 
 def _ordered_books_by_ids(db: Session, book_ids: list[int]) -> list[Book]:
@@ -283,6 +335,20 @@ def _safe_load_list_json(raw: str) -> list:
     return loaded if isinstance(loaded, list) else []
 
 
+def _to_consent_response(current_status_row) -> PersonalizationConsentStatusResponse:
+    status = (current_status_row.consent_status or "pending").strip().lower()
+    if status not in {"pending", "agreed", "declined"}:
+        status = "pending"
+    return PersonalizationConsentStatusResponse(
+        success=True,
+        status=status,  # type: ignore[arg-type]
+        can_use_personalization=status == CONSENT_AGREED,
+        consented_at=current_status_row.consented_at.isoformat() if current_status_row.consented_at else None,
+        declined_at=current_status_row.declined_at.isoformat() if current_status_row.declined_at else None,
+        updated_at=current_status_row.updated_at.isoformat() if current_status_row.updated_at else None,
+    )
+
+
 def _build_discussion_history_item(
     session_row: AIDiscussionSession,
     book_map: dict[int, Book],
@@ -319,6 +385,32 @@ def _build_discussion_history_item(
     )
 
 
+@router.get("/personalization-consent/me", response_model=PersonalizationConsentStatusResponse)
+def get_personalization_consent_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = PersonalizationConsentService.get_or_create(db, current_user.id)
+    return _to_consent_response(row)
+
+
+@router.put("/personalization-consent", response_model=PersonalizationConsentStatusResponse)
+def update_personalization_consent_status(
+    request: PersonalizationConsentUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        row = PersonalizationConsentService.update_status(
+            db=db,
+            user_id=current_user.id,
+            status=request.status,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _to_consent_response(row)
+
+
 @router.post("/chat", response_model=RecommendationResponse)
 def chat_recommendation(
     request: RecommendationRequest,
@@ -327,7 +419,8 @@ def chat_recommendation(
 ):
     """AI 추천 채팅 (로그인 필수)"""
 
-    profile = PersonalizationService.get_profile(db, current_user.id)
+    can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+    profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
     intent = RecommendationService.classify_user_intent(request.message)
 
@@ -580,16 +673,20 @@ def chat_recommendation(
 @router.get("/home/personalized-books", response_model=RecommendationResponse)
 def get_home_personalized_books(
     limit: int = Query(default=4, ge=1, le=8),
+    refresh: bool = Query(default=False, description="true면 캐시를 무시하고 AI 추천을 재생성합니다."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """추천 페이지 상단 개인화 AI 추천 도서 조회."""
-    profile = PersonalizationService.get_profile(db, current_user.id)
+    can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
+    profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
     cache_key = _build_home_personalized_cache_key(current_user.id, limit, profile)
-    cached_response = _get_cached_home_personalized_response(cache_key)
-    if cached_response is not None:
-        return cached_response
+    if not refresh:
+        # 빠른 첫 렌더를 위해 stale 캐시도 즉시 반환
+        cached_response = _get_cached_home_personalized_response(cache_key, allow_stale=True)
+        if cached_response is not None:
+            return cached_response
 
     candidate_limit = max(24, limit * 8)
     if profile:
@@ -628,6 +725,13 @@ def get_home_personalized_books(
             .limit(candidate_limit)
             .all()
         )
+
+    # 최근 노출 도서와의 중복을 줄여 같은 책 반복 호출을 완화
+    recent_ids = set(_get_recent_home_personalized_ids(cache_key))
+    if recent_ids:
+        non_recent_candidates = [book for book in candidate_books if book.id not in recent_ids]
+        if len(non_recent_candidates) >= max(limit * 2, 8):
+            candidate_books = non_recent_candidates + [book for book in candidate_books if book.id in recent_ids]
 
     if not candidate_books:
         return RecommendationResponse(
@@ -676,6 +780,24 @@ def get_home_personalized_books(
                 break
 
     selected_books = selected_books[:limit]
+
+    # AI 결과가 최근 추천과 지나치게 겹치면 비중복 도서로 보정(토큰 추가 사용 없음)
+    if recent_ids and selected_books:
+        overlap_ratio = sum(1 for book in selected_books if book.id in recent_ids) / max(len(selected_books), 1)
+        if overlap_ratio >= 0.75:
+            rotated: list[Book] = [book for book in selected_books if book.id not in recent_ids]
+            used_ids = {book.id for book in rotated}
+            for book in candidate_books:
+                if book.id in used_ids or book.id in recent_ids:
+                    continue
+                rotated.append(book)
+                used_ids.add(book.id)
+                if len(rotated) >= limit:
+                    break
+            if len(rotated) >= limit:
+                selected_books = rotated[:limit]
+
+    _set_recent_home_personalized_ids(cache_key, [book.id for book in selected_books])
     reason_map = ai_result.get("reasons") or {}
     fallback_applied = ai_result.get("provider") == "fallback"
     fallback_reason = ai_result.get("fallback_reason") if fallback_applied else None
@@ -819,6 +941,7 @@ def analyze_taste_profile(
     current_user: User = Depends(get_current_user)
 ):
     """사용자 독서 성향 분석 및 저장"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     try:
         profile, missing_ids = PersonalizationService.analyze_and_save_profile(
             db=db,
@@ -848,6 +971,7 @@ def get_my_taste_profile(
     current_user: User = Depends(get_current_user)
 ):
     """현재 사용자 독서 성향 프로파일 조회"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     profile = PersonalizationService.get_profile(db, current_user.id)
     if not profile:
         raise HTTPException(
@@ -864,6 +988,7 @@ def compare_books_personalized(
     current_user: User = Depends(get_current_user)
 ):
     """사용자 성향 기반 도서 비교"""
+    PersonalizationConsentService.ensure_agreed(db, current_user.id)
     try:
         result = PersonalizationService.compare_books_for_user(
             db=db,

@@ -2,7 +2,7 @@
 사용자 독서 성향 분석/개인화 비교 스키마
 """
 
-from typing import List, Optional
+from typing import List, Optional, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -79,6 +79,26 @@ class TasteProfileAnalyzeResponse(BaseModel):
     message: str
     profile: TasteProfileData
     missing_book_ids: List[int] = Field(default_factory=list)
+
+
+class PersonalizationConsentUpdateRequest(BaseModel):
+    """개인화 동의 상태 업데이트 요청"""
+
+    status: Literal["agreed", "declined"] = Field(
+        ...,
+        description="개인화 동의 상태 (agreed: 동의, declined: 미동의)",
+    )
+
+
+class PersonalizationConsentStatusResponse(BaseModel):
+    """개인화 동의 상태 응답"""
+
+    success: bool = True
+    status: Literal["pending", "agreed", "declined"]
+    can_use_personalization: bool
+    consented_at: Optional[str] = None
+    declined_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class PersonalizedCompareRequest(BaseModel):

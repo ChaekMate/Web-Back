@@ -63,6 +63,7 @@ def init_db():
         BookReview,
         BookReviewHelpfulVote,
         UserTasteProfile,
+        UserPersonalizationConsent,
         User,
         UserFollow,
         Wishlist,
