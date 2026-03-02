@@ -9,11 +9,13 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
+from app.core.auth import get_current_user_optional
 from app.models.book import Book
 from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.user import User
 from app.services.book_service import BookService
 from app.services.ai_feature_service import AIFeatureService
+from app.services.personalization_service import PersonalizationService
 from app.schemas.compare import BookCompareRequest
 from datetime import datetime, timedelta, date
 import re
@@ -1144,16 +1146,29 @@ def get_store_link(
 
 
 @router.get("/{book_id}")
-def get_book_detail(book_id: int, db: Session = Depends(get_db)):
+def get_book_detail(
+    book_id: int,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
     """도서 상세 조회"""
     book = BookService.get_book_by_id(db, book_id)
 
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
 
+    book_data = serialize_book(book)
+    book_data["match_score"] = None
+
+    if current_user:
+        profile = PersonalizationService.get_profile(db, current_user.id)
+        if profile:
+            fit_result = PersonalizationService.score_book_fit(profile, book)
+            book_data["match_score"] = fit_result.get("fit_score")
+
     return {
         "success": True,
-        "data": serialize_book(book),
+        "data": book_data,
     }
 
 
