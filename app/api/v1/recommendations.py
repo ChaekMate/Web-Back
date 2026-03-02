@@ -48,8 +48,12 @@ from app.schemas.personalization import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-HOME_PERSONALIZED_CACHE_TTL = timedelta(minutes=8)
-_home_personalized_cache: dict[str, tuple[datetime, RecommendationResponse]] = {}
+HOME_PERSONALIZED_CACHE_TTL = timedelta(minutes=20)
+HOME_PERSONALIZED_CACHE_STALE_TTL = timedelta(hours=6)
+_home_personalized_cache: dict[str, tuple[datetime, datetime, RecommendationResponse]] = {}
+HOME_PERSONALIZED_RECENT_TTL = timedelta(days=1)
+HOME_PERSONALIZED_RECENT_MAX_IDS = 24
+_home_personalized_recent_ids: dict[str, tuple[datetime, list[int]]] = {}
 
 
 def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str:
@@ -65,28 +69,70 @@ def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str
     return f"user={user_id}|limit={limit}|{profile_sig}"
 
 
-def _get_cached_home_personalized_response(cache_key: str) -> RecommendationResponse | None:
+def _get_cached_home_personalized_response(
+    cache_key: str,
+    allow_stale: bool = False,
+) -> RecommendationResponse | None:
     cached = _home_personalized_cache.get(cache_key)
     if not cached:
         return None
 
-    expires_at, response = cached
-    if datetime.utcnow() >= expires_at:
+    fresh_until, stale_until, response = cached
+    now = datetime.utcnow()
+    if now >= stale_until:
         _home_personalized_cache.pop(cache_key, None)
         return None
-    return response
+    if allow_stale:
+        return response
+    if now < fresh_until:
+        return response
+    return None
 
 
 def _set_cached_home_personalized_response(cache_key: str, response: RecommendationResponse) -> None:
     if len(_home_personalized_cache) > 256:
         now = datetime.utcnow()
-        expired_keys = [key for key, (expires_at, _) in _home_personalized_cache.items() if expires_at <= now]
+        expired_keys = [key for key, (_, stale_until, _) in _home_personalized_cache.items() if stale_until <= now]
         for key in expired_keys:
             _home_personalized_cache.pop(key, None)
         if len(_home_personalized_cache) > 256:
             _home_personalized_cache.clear()
 
-    _home_personalized_cache[cache_key] = (datetime.utcnow() + HOME_PERSONALIZED_CACHE_TTL, response)
+    now = datetime.utcnow()
+    _home_personalized_cache[cache_key] = (
+        now + HOME_PERSONALIZED_CACHE_TTL,
+        now + HOME_PERSONALIZED_CACHE_STALE_TTL,
+        response,
+    )
+
+
+def _get_recent_home_personalized_ids(cache_key: str) -> list[int]:
+    entry = _home_personalized_recent_ids.get(cache_key)
+    if not entry:
+        return []
+
+    expires_at, ids = entry
+    if datetime.utcnow() >= expires_at:
+        _home_personalized_recent_ids.pop(cache_key, None)
+        return []
+
+    return [int(book_id) for book_id in ids if isinstance(book_id, int) or str(book_id).isdigit()]
+
+
+def _set_recent_home_personalized_ids(cache_key: str, selected_ids: list[int]) -> None:
+    current_ids = _get_recent_home_personalized_ids(cache_key)
+    merged: list[int] = []
+    for book_id in selected_ids + current_ids:
+        if book_id in merged:
+            continue
+        merged.append(int(book_id))
+        if len(merged) >= HOME_PERSONALIZED_RECENT_MAX_IDS:
+            break
+
+    _home_personalized_recent_ids[cache_key] = (
+        datetime.utcnow() + HOME_PERSONALIZED_RECENT_TTL,
+        merged,
+    )
 
 
 def _ordered_books_by_ids(db: Session, book_ids: list[int]) -> list[Book]:
@@ -627,6 +673,7 @@ def chat_recommendation(
 @router.get("/home/personalized-books", response_model=RecommendationResponse)
 def get_home_personalized_books(
     limit: int = Query(default=4, ge=1, le=8),
+    refresh: bool = Query(default=False, description="true면 캐시를 무시하고 AI 추천을 재생성합니다."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -635,9 +682,11 @@ def get_home_personalized_books(
     profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
     cache_key = _build_home_personalized_cache_key(current_user.id, limit, profile)
-    cached_response = _get_cached_home_personalized_response(cache_key)
-    if cached_response is not None:
-        return cached_response
+    if not refresh:
+        # 빠른 첫 렌더를 위해 stale 캐시도 즉시 반환
+        cached_response = _get_cached_home_personalized_response(cache_key, allow_stale=True)
+        if cached_response is not None:
+            return cached_response
 
     candidate_limit = max(24, limit * 8)
     if profile:
@@ -676,6 +725,13 @@ def get_home_personalized_books(
             .limit(candidate_limit)
             .all()
         )
+
+    # 최근 노출 도서와의 중복을 줄여 같은 책 반복 호출을 완화
+    recent_ids = set(_get_recent_home_personalized_ids(cache_key))
+    if recent_ids:
+        non_recent_candidates = [book for book in candidate_books if book.id not in recent_ids]
+        if len(non_recent_candidates) >= max(limit * 2, 8):
+            candidate_books = non_recent_candidates + [book for book in candidate_books if book.id in recent_ids]
 
     if not candidate_books:
         return RecommendationResponse(
@@ -724,6 +780,24 @@ def get_home_personalized_books(
                 break
 
     selected_books = selected_books[:limit]
+
+    # AI 결과가 최근 추천과 지나치게 겹치면 비중복 도서로 보정(토큰 추가 사용 없음)
+    if recent_ids and selected_books:
+        overlap_ratio = sum(1 for book in selected_books if book.id in recent_ids) / max(len(selected_books), 1)
+        if overlap_ratio >= 0.75:
+            rotated: list[Book] = [book for book in selected_books if book.id not in recent_ids]
+            used_ids = {book.id for book in rotated}
+            for book in candidate_books:
+                if book.id in used_ids or book.id in recent_ids:
+                    continue
+                rotated.append(book)
+                used_ids.add(book.id)
+                if len(rotated) >= limit:
+                    break
+            if len(rotated) >= limit:
+                selected_books = rotated[:limit]
+
+    _set_recent_home_personalized_ids(cache_key, [book.id for book in selected_books])
     reason_map = ai_result.get("reasons") or {}
     fallback_applied = ai_result.get("provider") == "fallback"
     fallback_reason = ai_result.get("fallback_reason") if fallback_applied else None

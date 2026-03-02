@@ -580,6 +580,7 @@ def get_theme_books(
 @router.get("/curator-picks")
 async def get_curator_picks(
     limit: int = Query(3, ge=1, le=10),
+    refresh: bool = Query(default=False, description="true면 캐시를 무시하고 AI 추천을 재생성합니다."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -594,15 +595,17 @@ async def get_curator_picks(
             .first()
         )
 
-        if snapshot and snapshot.expires_at and snapshot.expires_at > now:
+        if snapshot and not refresh:
             try:
                 cached_data = json.loads(snapshot.payload_json or "[]")
                 if isinstance(cached_data, list):
+                    is_fresh = bool(snapshot.expires_at and snapshot.expires_at > now)
                     return {
                         "success": True,
                         "cached": True,
+                        "cache_fresh": is_fresh,
                         "refreshed_at": snapshot.generated_at.isoformat() if snapshot.generated_at else None,
-                        "cache_expires_at": snapshot.expires_at.isoformat(),
+                        "cache_expires_at": snapshot.expires_at.isoformat() if snapshot.expires_at else None,
                         "selection_ai_provider": snapshot.ai_provider,
                         "selection_ai_model": snapshot.ai_model,
                         "data": cached_data,
