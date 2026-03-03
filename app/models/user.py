@@ -42,3 +42,6 @@ class User(Base):
     personalization_consent = relationship(
         "UserPersonalizationConsent", back_populates="user", uselist=False, cascade="all, delete-orphan"
     )
+    phone_number_row = relationship(
+        "UserPhoneNumber", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
