@@ -78,6 +78,39 @@ class Settings:
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7  # ✅ 추가됨
+    PASSWORD_RESET_CODE_EXPIRE_MINUTES: int = int(
+        os.getenv("PASSWORD_RESET_CODE_EXPIRE_MINUTES", "5")
+    )
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = int(
+        os.getenv("PASSWORD_RESET_TOKEN_EXPIRE_MINUTES", "10")
+    )
+    PASSWORD_RESET_MAX_ATTEMPTS: int = int(
+        os.getenv("PASSWORD_RESET_MAX_ATTEMPTS", "5")
+    )
+    PASSWORD_RESET_RESEND_COOLDOWN_SECONDS: int = int(
+        os.getenv("PASSWORD_RESET_RESEND_COOLDOWN_SECONDS", "60")
+    )
+
+    # ==================== 이메일(SMTP) 설정 ====================
+    SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USERNAME: str = os.getenv("SMTP_USERNAME", "")
+    SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM_EMAIL: str = os.getenv("SMTP_FROM_EMAIL", "")
+    SMTP_FROM_NAME: str = os.getenv("SMTP_FROM_NAME", "ChaekMate")
+    SMTP_USE_TLS: bool = os.getenv("SMTP_USE_TLS", "True").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+    SMTP_USE_SSL: bool = os.getenv("SMTP_USE_SSL", "False").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+    # ==================== SMS 설정 ====================
+    SMS_PROVIDER: str = os.getenv("SMS_PROVIDER", "mock")
 
     # ==================== AI Curator 설정 ====================
     AI_CURATOR_PATH: str = os.getenv(
