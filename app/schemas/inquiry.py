@@ -4,24 +4,7 @@
 from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
-from enum import Enum
-
-
-class InquiryStatus(str, Enum):
-    """문의 상태"""
-    pending = "pending"
-    completed = "completed"
-
-
-class InquiryCategory(str, Enum):
-    """문의 유형"""
-    ai = "ai"
-    purchase = "purchase"
-    sns = "sns"
-    account = "account"
-    bug = "bug"
-    suggestion = "suggestion"
-    etc = "etc"
+from app.models.inquiry import InquiryCategory, InquiryStatus
 
 
 # 문의 생성
@@ -36,6 +19,12 @@ class InquiryCreate(BaseModel):
 class InquiryAnswer(BaseModel):
     """관리자 답변 요청"""
     admin_reply: str = Field(..., min_length=1)
+
+
+class InquiryStatusUpdate(BaseModel):
+    """문의 상태 변경 요청"""
+    status: InquiryStatus
+    admin_note: Optional[str] = Field(default=None, max_length=2000)
 
 
 # 문의 응답

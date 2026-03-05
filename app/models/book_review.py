@@ -53,6 +53,10 @@ class BookReview(Base):
         back_populates="review",
         cascade="all, delete-orphan",
     )
+    comments = relationship(
+        "BookReviewComment",
+        cascade="all, delete-orphan",
+    )
 
     def __repr__(self):
         return f"<BookReview(id={self.id}, book_id={self.book_id}, user_id={self.user_id}, rating={self.rating})>"

@@ -11,9 +11,19 @@ from app.core.database import get_db
 from app.core.auth import get_current_user, require_admin
 from app.models.user import User
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.services.notification_service import (
+    create_inquiry_received_notification,
+    create_inquiry_reply_notification,
+    create_inquiry_reply_updated_notification,
+    create_inquiry_status_changed_notification,
+    create_partnership_additional_info_requested_notification,
+    create_partnership_inquiry_received_notification,
+    maybe_notify_admin_inquiry_backlog,
+)
 from app.schemas.inquiry import (
     InquiryCreate,
     InquiryAnswer,
+    InquiryStatusUpdate,
     InquiryResponse,
     InquiryListResponse,
     InquiryPreview
@@ -21,6 +31,44 @@ from app.schemas.inquiry import (
 from datetime import datetime
 
 router = APIRouter(prefix="/api/v1/inquiries", tags=["inquiries"])
+
+
+def _is_partnership_inquiry(inquiry: Inquiry) -> bool:
+    title = (inquiry.title or "").strip()
+    return title.startswith("[제휴문의]")
+
+
+def _status_label(value: InquiryStatus) -> str:
+    return "답변완료" if value == InquiryStatus.completed else "답변대기"
+
+
+def _save_admin_reply(
+    inquiry: Inquiry,
+    answer_data: InquiryAnswer,
+    db: Session,
+) -> Inquiry:
+    previous_reply = (inquiry.admin_reply or "").strip()
+    was_completed = inquiry.status == InquiryStatus.completed
+
+    inquiry.admin_reply = answer_data.admin_reply
+    inquiry.replied_at = datetime.utcnow()
+    inquiry.status = InquiryStatus.completed
+
+    if not was_completed:
+        create_inquiry_reply_notification(db, user_id=inquiry.user_id, inquiry_id=inquiry.id, inquiry_title=inquiry.title)
+    elif previous_reply != answer_data.admin_reply.strip():
+        create_inquiry_reply_updated_notification(
+            db,
+            user_id=inquiry.user_id,
+            inquiry_id=inquiry.id,
+            inquiry_title=inquiry.title,
+        )
+
+    maybe_notify_admin_inquiry_backlog(db)
+
+    db.commit()
+    db.refresh(inquiry)
+    return inquiry
 
 
 # ==================== 사용자용 API ====================
@@ -45,6 +93,24 @@ def create_inquiry(
     db.add(new_inquiry)
     db.commit()
     db.refresh(new_inquiry)
+
+    if _is_partnership_inquiry(new_inquiry):
+        create_partnership_inquiry_received_notification(
+            db,
+            user_id=current_user.id,
+            inquiry_id=new_inquiry.id,
+            inquiry_title=new_inquiry.title,
+        )
+    else:
+        create_inquiry_received_notification(
+            db,
+            user_id=current_user.id,
+            inquiry_id=new_inquiry.id,
+            inquiry_title=new_inquiry.title,
+        )
+
+    maybe_notify_admin_inquiry_backlog(db)
+    db.commit()
     
     return new_inquiry
 
@@ -201,15 +267,7 @@ def answer_inquiry(
             detail="문의를 찾을 수 없습니다."
         )
     
-    # 답변 저장
-    inquiry.admin_reply = answer_data.admin_reply
-    inquiry.replied_at = datetime.utcnow()
-    inquiry.status = InquiryStatus.completed
-    
-    db.commit()
-    db.refresh(inquiry)
-    
-    return inquiry
+    return _save_admin_reply(inquiry, answer_data, db)
 
 
 @router.post("/admin/{inquiry_id}/answer", response_model=InquiryResponse)
@@ -230,14 +288,79 @@ def answer_inquiry_legacy(
             detail="문의를 찾을 수 없습니다."
         )
     
-    # 답변 저장
-    inquiry.admin_reply = answer_data.admin_reply
+    return _save_admin_reply(inquiry, answer_data, db)
+
+
+@router.post("/admin/{inquiry_id}/request-additional-info", response_model=InquiryResponse)
+def request_partnership_additional_info(
+    inquiry_id: int,
+    answer_data: InquiryAnswer,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    inquiry = db.query(Inquiry).filter(Inquiry.id == inquiry_id).first()
+
+    if not inquiry:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="문의를 찾을 수 없습니다."
+        )
+    if not _is_partnership_inquiry(inquiry):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="제휴 문의에만 사용할 수 있습니다."
+        )
+
+    inquiry.status = InquiryStatus.pending
+    inquiry.admin_reply = f"[추가 자료 요청]\n{answer_data.admin_reply.strip()}"
     inquiry.replied_at = datetime.utcnow()
-    inquiry.status = InquiryStatus.completed
-    
+
+    create_partnership_additional_info_requested_notification(
+        db,
+        user_id=inquiry.user_id,
+        inquiry_id=inquiry.id,
+        request_message=answer_data.admin_reply,
+    )
+
+    maybe_notify_admin_inquiry_backlog(db)
     db.commit()
     db.refresh(inquiry)
-    
+    return inquiry
+
+
+@router.put("/admin/{inquiry_id}/status", response_model=InquiryResponse)
+def update_inquiry_status(
+    inquiry_id: int,
+    payload: InquiryStatusUpdate,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    inquiry = db.query(Inquiry).filter(Inquiry.id == inquiry_id).first()
+
+    if not inquiry:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="문의를 찾을 수 없습니다."
+        )
+
+    previous_status = inquiry.status
+    inquiry.status = payload.status
+    if payload.admin_note:
+        inquiry.admin_reply = (payload.admin_note or "").strip()
+        inquiry.replied_at = datetime.utcnow()
+
+    if previous_status != payload.status:
+        create_inquiry_status_changed_notification(
+            db,
+            user_id=inquiry.user_id,
+            inquiry_id=inquiry.id,
+            old_status=_status_label(previous_status),
+            new_status=_status_label(payload.status),
+        )
+
+    maybe_notify_admin_inquiry_backlog(db)
+    db.commit()
+    db.refresh(inquiry)
     return inquiry
 
 

@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
 from app.core.database import init_db
-from app.api.v1 import inquiry, notice
+from app.api.v1 import inquiry, notice, notifications, reports
 
 # 라우터 import
 from app.api.v1 import auth, books, recommendations, wishlist, analytics, mypage, sentences, reviews
@@ -77,6 +77,8 @@ app.include_router(sentences.router, prefix="/api/v1/sentences", tags=["Sentence
 app.include_router(reviews.router, prefix="/api/v1/reviews", tags=["Reviews"])
 app.include_router(inquiry.router)
 app.include_router(notice.router)
+app.include_router(notifications.router)
+app.include_router(reports.router)
 
 if __name__ == "__main__":
     import uvicorn

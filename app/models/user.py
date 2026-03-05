@@ -2,11 +2,10 @@
 사용자 모델
 """
 
-from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP, DateTime
+from sqlalchemy import Column, Integer, String, Boolean, TIMESTAMP
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from app.core.database import Base
-from datetime import datetime
 
 
 class User(Base):
@@ -44,4 +43,15 @@ class User(Base):
     )
     phone_number_row = relationship(
         "UserPhoneNumber", back_populates="user", uselist=False, cascade="all, delete-orphan"
+    )
+    review_comments = relationship(
+        "BookReviewComment",
+        cascade="all, delete-orphan",
+    )
+    content_reports = relationship(
+        "ContentReport",
+        cascade="all, delete-orphan",
+    )
+    notifications = relationship(
+        "Notification", back_populates="user", cascade="all, delete-orphan"
     )

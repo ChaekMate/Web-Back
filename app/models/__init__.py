@@ -14,10 +14,13 @@ from app.models.sentence_user_action import SentenceUserAction
 from app.models.user_follow import UserFollow
 from app.models.book_review import BookReview
 from app.models.book_review_helpful_vote import BookReviewHelpfulVote
+from app.models.book_review_comment import BookReviewComment
+from app.models.content_report import ContentReport
 from app.models.user_taste_profile import UserTasteProfile
 from app.models.user_personalization_consent import UserPersonalizationConsent
 from app.models.user_phone_number import UserPhoneNumber
 from app.models.password_reset_code import PasswordResetCode
+from app.models.notification import Notification
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.recommendation_failure_case import RecommendationFailureCase
@@ -39,10 +42,13 @@ __all__ = [
     "UserFollow",
     "BookReview",
     "BookReviewHelpfulVote",
+    "BookReviewComment",
+    "ContentReport",
     "UserTasteProfile",
     "UserPersonalizationConsent",
     "UserPhoneNumber",
     "PasswordResetCode",
+    "Notification",
     "AIDiscussionSession",
     "CuratorPickSnapshot",
     "RecommendationFailureCase",
