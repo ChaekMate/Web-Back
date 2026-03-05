@@ -11,6 +11,10 @@ from app.core.database import get_db
 from app.core.auth import get_current_user, require_admin
 from app.models.user import User
 from app.models.notice import Notice, NoticeType
+from app.services.notification_service import (
+    create_admin_delivery_failed_notification,
+    create_notice_broadcast_notifications,
+)
 from app.schemas.notice import (
     NoticeCreate,
     NoticeUpdate,
@@ -99,6 +103,17 @@ def create_notice(
     db.add(new_notice)
     db.commit()
     db.refresh(new_notice)
+
+    if new_notice.is_published:
+        _, failed_count = create_notice_broadcast_notifications(
+            db,
+            notice_id=new_notice.id,
+            notice_type=new_notice.type.value if hasattr(new_notice.type, "value") else str(new_notice.type),
+            title=new_notice.title,
+            content=new_notice.content,
+        )
+        create_admin_delivery_failed_notification(db, failed_count=failed_count)
+        db.commit()
     
     # 작성자 이메일 추가
     new_notice.author_email = current_user.email
@@ -181,6 +196,11 @@ def update_notice(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="공지사항을 찾을 수 없습니다."
         )
+
+    was_published = bool(notice.is_published)
+    previous_title = notice.title or ""
+    previous_content = notice.content or ""
+    previous_type = notice.type.value if hasattr(notice.type, "value") else str(notice.type)
     
     # 수정할 필드만 업데이트
     update_data = notice_data.dict(exclude_unset=True)
@@ -189,6 +209,24 @@ def update_notice(
     
     db.commit()
     db.refresh(notice)
+
+    current_type = notice.type.value if hasattr(notice.type, "value") else str(notice.type)
+    content_changed = (
+        previous_title != notice.title
+        or previous_content != notice.content
+        or previous_type != current_type
+    )
+    should_broadcast = bool(notice.is_published) and (not was_published or content_changed)
+    if should_broadcast:
+        _, failed_count = create_notice_broadcast_notifications(
+            db,
+            notice_id=notice.id,
+            notice_type=current_type,
+            title=notice.title,
+            content=notice.content,
+        )
+        create_admin_delivery_failed_notification(db, failed_count=failed_count)
+        db.commit()
     
     # 작성자 이메일 추가
     notice.author_email = notice.author.email if notice.author else None

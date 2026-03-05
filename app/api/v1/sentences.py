@@ -25,6 +25,13 @@ from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
 from app.services.ai_feature_service import AIFeatureService
+from app.services.notification_service import (
+    create_follow_notification,
+    create_sentence_bookmark_notification,
+    create_sentence_comment_notification,
+    create_sentence_comment_reply_notification,
+    create_sentence_like_notification,
+)
 
 router = APIRouter()
 
@@ -688,6 +695,13 @@ def update_sentence_like(
                 action_type="like",
             )
         )
+        if post.user_id != current_user.id:
+            create_sentence_like_notification(
+                db,
+                user_id=post.user_id,
+                sentence_id=post.id,
+                actor_name=current_user.name or "사용자",
+            )
     db.commit()
     db.refresh(post)
     return {"success": True, "data": {"likes": post.like_count}}
@@ -713,6 +727,13 @@ def update_sentence_bookmark(
                 action_type="bookmark",
             )
         )
+        if post.user_id != current_user.id:
+            create_sentence_bookmark_notification(
+                db,
+                user_id=post.user_id,
+                sentence_id=post.id,
+                actor_name=current_user.name or "사용자",
+            )
     db.commit()
     db.refresh(post)
     return {"success": True, "data": {"bookmarks": post.bookmark_count}}
@@ -864,6 +885,23 @@ def create_sentence_comment(
     if not post:
         raise HTTPException(status_code=404, detail="Sentence post not found")
 
+    participant_rows = (
+        db.query(SentenceComment.user_id)
+        .filter(SentenceComment.post_id == sentence_id)
+        .order_by(SentenceComment.created_at.desc(), SentenceComment.id.desc())
+        .all()
+    )
+    participant_ids = []
+    seen_participants = set()
+    for row in participant_rows:
+        participant_id = int(row[0])
+        if participant_id in seen_participants:
+            continue
+        seen_participants.add(participant_id)
+        participant_ids.append(participant_id)
+        if len(participant_ids) >= 20:
+            break
+
     comment = SentenceComment(
         post_id=sentence_id,
         user_id=current_user.id,
@@ -871,6 +909,27 @@ def create_sentence_comment(
     )
     db.add(comment)
     post.comment_count = (post.comment_count or 0) + 1
+
+    if post.user_id != current_user.id:
+        create_sentence_comment_notification(
+            db,
+            user_id=post.user_id,
+            sentence_id=sentence_id,
+            commenter_name=current_user.name or "사용자",
+            comment_content=comment.content,
+        )
+
+    for participant_id in participant_ids:
+        if participant_id in {current_user.id, post.user_id}:
+            continue
+        create_sentence_comment_reply_notification(
+            db,
+            user_id=participant_id,
+            sentence_id=sentence_id,
+            replier_name=current_user.name or "사용자",
+            comment_content=comment.content,
+        )
+
     db.commit()
     db.refresh(comment)
     return {"success": True, "data": serialize_comment_item(comment, request, current_user.id)}
@@ -928,6 +987,11 @@ def toggle_follow_user(
     else:
         db.add(UserFollow(follower_id=current_user.id, following_id=user_id))
         following = True
+        create_follow_notification(
+            db,
+            user_id=user_id,
+            follower_name=current_user.name or "사용자",
+        )
     db.commit()
 
     followers_count = db.query(UserFollow).filter(UserFollow.following_id == user_id).count()

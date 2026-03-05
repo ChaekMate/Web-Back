@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -16,8 +16,14 @@ from app.core.auth import get_current_user, get_current_user_optional
 from app.core.database import get_db
 from app.models.book import Book
 from app.models.book_review import BookReview
+from app.models.book_review_comment import BookReviewComment
 from app.models.book_review_helpful_vote import BookReviewHelpfulVote
 from app.models.user import User
+from app.services.notification_service import (
+    create_review_comment_notification,
+    create_review_comment_reply_notification,
+    create_review_helpful_notification,
+)
 
 router = APIRouter()
 
@@ -32,6 +38,11 @@ class ReviewUpsertRequest(BaseModel):
     recommend_to: List[str] = Field(default_factory=list)
     has_spoiler: bool = False
     visibility: Literal["public", "friends", "private"] = "public"
+
+
+class ReviewCommentCreateRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=1000)
+    parent_comment_id: Optional[int] = Field(default=None, ge=1)
 
 
 def _normalize_text(value: Optional[str]) -> Optional[str]:
@@ -87,6 +98,23 @@ def _serialize_review(review: BookReview, current_user_id: Optional[int], helpfu
         "is_mine": bool(current_user_id is not None and review.user_id == current_user_id),
         "created_at": review.created_at.isoformat() if review.created_at else None,
         "updated_at": review.updated_at.isoformat() if review.updated_at else None,
+    }
+
+
+def _serialize_review_comment(comment: BookReviewComment, current_user_id: Optional[int]) -> Dict:
+    author_name = comment.user.name if comment.user else "사용자"
+    return {
+        "id": comment.id,
+        "review_id": comment.review_id,
+        "parent_comment_id": comment.parent_comment_id,
+        "content": comment.content,
+        "author": {
+            "id": comment.user_id,
+            "name": author_name,
+        },
+        "is_mine": bool(current_user_id is not None and comment.user_id == current_user_id),
+        "created_at": comment.created_at.isoformat() if comment.created_at else None,
+        "updated_at": comment.updated_at.isoformat() if comment.updated_at else None,
     }
 
 
@@ -372,6 +400,14 @@ def toggle_review_helpful(
     else:
         db.add(BookReviewHelpfulVote(review_id=review_id, user_id=current_user.id))
         helpful_by_me = True
+        if review.user_id != current_user.id:
+            create_review_helpful_notification(
+                db,
+                user_id=review.user_id,
+                review_id=review.id,
+                book_id=review.book_id,
+                actor_name=current_user.name or "사용자",
+            )
 
     db.flush()
     helpful_count = (
@@ -391,3 +427,137 @@ def toggle_review_helpful(
             "helpful_count": int(helpful_count),
         },
     }
+
+
+@router.get("/{review_id}/comments")
+def get_review_comments(
+    review_id: int,
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    review = db.query(BookReview).filter(BookReview.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+
+    base = (
+        db.query(BookReviewComment)
+        .filter(BookReviewComment.review_id == review_id)
+        .order_by(BookReviewComment.created_at.asc(), BookReviewComment.id.asc())
+    )
+    total = base.count()
+    rows = base.offset(offset).limit(limit).all()
+
+    return {
+        "success": True,
+        "data": {
+            "total": total,
+            "items": [
+                _serialize_review_comment(comment, current_user.id if current_user else None)
+                for comment in rows
+            ],
+        },
+    }
+
+
+@router.post("/{review_id}/comments", status_code=status.HTTP_201_CREATED)
+def create_review_comment(
+    review_id: int,
+    payload: ReviewCommentCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    review = db.query(BookReview).filter(BookReview.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+
+    parent_comment = None
+    if payload.parent_comment_id is not None:
+        parent_comment = (
+            db.query(BookReviewComment)
+            .filter(
+                BookReviewComment.id == payload.parent_comment_id,
+                BookReviewComment.review_id == review_id,
+            )
+            .first()
+        )
+        if not parent_comment:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent comment not found")
+
+    comment = BookReviewComment(
+        review_id=review_id,
+        user_id=current_user.id,
+        parent_comment_id=payload.parent_comment_id,
+        content=payload.content.strip(),
+    )
+    db.add(comment)
+
+    if parent_comment is None:
+        if review.user_id != current_user.id:
+            create_review_comment_notification(
+                db,
+                user_id=review.user_id,
+                review_id=review.id,
+                book_id=review.book_id,
+                actor_name=current_user.name or "사용자",
+                comment_content=comment.content,
+            )
+    else:
+        if parent_comment.user_id != current_user.id:
+            create_review_comment_reply_notification(
+                db,
+                user_id=parent_comment.user_id,
+                review_id=review.id,
+                book_id=review.book_id,
+                actor_name=current_user.name or "사용자",
+                comment_content=comment.content,
+            )
+        if review.user_id not in {current_user.id, parent_comment.user_id}:
+            create_review_comment_notification(
+                db,
+                user_id=review.user_id,
+                review_id=review.id,
+                book_id=review.book_id,
+                actor_name=current_user.name or "사용자",
+                comment_content=comment.content,
+            )
+
+    db.commit()
+    db.refresh(comment)
+
+    return {
+        "success": True,
+        "data": _serialize_review_comment(comment, current_user.id),
+    }
+
+
+@router.delete("/{review_id}/comments/{comment_id}")
+def delete_review_comment(
+    review_id: int,
+    comment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    row = (
+        db.query(BookReviewComment)
+        .filter(
+            BookReviewComment.id == comment_id,
+            BookReviewComment.review_id == review_id,
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+
+    review = db.query(BookReview).filter(BookReview.id == review_id).first()
+    if not review:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Review not found")
+
+    can_delete = row.user_id == current_user.id or review.user_id == current_user.id or current_user.is_admin
+    if not can_delete:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No permission to delete comment")
+
+    db.delete(row)
+    db.commit()
+    return {"success": True, "data": {"id": comment_id}}
