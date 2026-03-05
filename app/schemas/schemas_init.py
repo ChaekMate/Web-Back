@@ -40,6 +40,19 @@ from app.schemas.personalization import (
     DiscussionHistoryListResponse,
     DiscussionHistoryDetailResponse,
 )
+from app.schemas.notification import (
+    NotificationResponse,
+    NotificationListData,
+    NotificationListResponse,
+    NotificationUnreadCountResponse,
+    NotificationReadResponse,
+)
+from app.schemas.report import (
+    ContentReportCreateRequest,
+    ContentReportStatusUpdateRequest,
+    ContentReportResponse,
+    ContentReportListResponse,
+)
 
 __all__ = [
     # Auth
@@ -81,4 +94,15 @@ __all__ = [
     "DiscussionHistoryItem",
     "DiscussionHistoryListResponse",
     "DiscussionHistoryDetailResponse",
+    # Notification
+    "NotificationResponse",
+    "NotificationListData",
+    "NotificationListResponse",
+    "NotificationUnreadCountResponse",
+    "NotificationReadResponse",
+    # Report
+    "ContentReportCreateRequest",
+    "ContentReportStatusUpdateRequest",
+    "ContentReportResponse",
+    "ContentReportListResponse",
 ]

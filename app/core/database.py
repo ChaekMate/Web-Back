@@ -3,7 +3,7 @@
 SQLAlchemy + PostgreSQL
 """
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
@@ -62,10 +62,13 @@ def init_db():
         RecommendationFailureCase,
         BookReview,
         BookReviewHelpfulVote,
+        BookReviewComment,
+        ContentReport,
         UserTasteProfile,
         UserPersonalizationConsent,
         UserPhoneNumber,
         PasswordResetCode,
+        Notification,
         User,
         UserFollow,
         Wishlist,
@@ -73,3 +76,29 @@ def init_db():
 
     # 테이블 생성
     Base.metadata.create_all(bind=engine)
+
+    _ensure_notification_enum_values()
+
+
+def _ensure_notification_enum_values() -> None:
+    """
+    PostgreSQL enum(notificationtype)에 신규 알림 타입이 누락된 경우 보강.
+    """
+    if not settings.DATABASE_URL.startswith("postgresql"):
+        return
+
+    from app.models.notification import NotificationType
+
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            exists = conn.execute(
+                text("SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'notificationtype')")
+            ).scalar()
+            if not exists:
+                return
+
+            for item in NotificationType:
+                safe_value = item.value.replace("'", "''")
+                conn.execute(text(f"ALTER TYPE notificationtype ADD VALUE IF NOT EXISTS '{safe_value}'"))
+    except Exception as error:
+        print(f"⚠️ notificationtype enum 보강 실패: {error}")
