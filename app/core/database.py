@@ -72,6 +72,7 @@ def init_db():
         User,
         UserFollow,
         Wishlist,
+        BetaSurvey,
     )
 
     # 테이블 생성
