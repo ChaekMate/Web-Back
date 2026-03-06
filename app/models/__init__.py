@@ -24,6 +24,7 @@ from app.models.notification import Notification
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.recommendation_failure_case import RecommendationFailureCase
+from app.models.beta_survey import BetaSurvey
 
 __all__ = [
     "User",
@@ -52,4 +53,5 @@ __all__ = [
     "AIDiscussionSession",
     "CuratorPickSnapshot",
     "RecommendationFailureCase",
+    "BetaSurvey",
 ]
