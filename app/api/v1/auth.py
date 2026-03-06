@@ -327,7 +327,7 @@ async def google_callback(code: str, db: Session = Depends(get_db)):
         email = user_data["email"]
         name = user_data.get("name", email.split("@")[0])
 
-        user = AuthService.get_or_create_oauth_user(
+        user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
@@ -343,7 +343,8 @@ async def google_callback(code: str, db: Session = Depends(get_db)):
         redirect_url = (
             f"{settings.FRONTEND_URL}/auth-callback.html?"
             f"access_token={jwt_access_token}&"
-            f"refresh_token={jwt_refresh_token}"
+            f"refresh_token={jwt_refresh_token}&"
+            f"is_new_user={'1' if is_new_user else '0'}"
         )
 
         return RedirectResponse(url=redirect_url)
@@ -508,7 +509,7 @@ async def kakao_callback(
         profile = kakao_account.get("profile", {})
         name = profile.get("nickname", email.split("@")[0])
 
-        user = AuthService.get_or_create_oauth_user(
+        user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
@@ -524,7 +525,8 @@ async def kakao_callback(
         redirect_url = (
             f"{settings.FRONTEND_URL}/auth-callback.html?"
             f"access_token={jwt_access_token}&"
-            f"refresh_token={jwt_refresh_token}"
+            f"refresh_token={jwt_refresh_token}&"
+            f"is_new_user={'1' if is_new_user else '0'}"
         )
 
         return RedirectResponse(url=redirect_url)
@@ -588,7 +590,7 @@ def complete_social_signup(request: SocialCompleteRequest, db: Session = Depends
             detail="이미 사용 중인 이메일입니다. 다른 이메일을 입력해주세요.",
         )
 
-    user = AuthService.get_or_create_oauth_user(
+    user, is_new_user = AuthService.get_or_create_oauth_user(
         db=db,
         email=email,
         name=name,
@@ -603,6 +605,7 @@ def complete_social_signup(request: SocialCompleteRequest, db: Session = Depends
         access_token=access_token,
         refresh_token=refresh_token,
         token_type="bearer",
+        is_new_user=is_new_user,
     )
 
 
@@ -692,7 +695,7 @@ async def naver_callback(code: str, state: str, db: Session = Depends(get_db)):
 
         name = response.get("name") or response.get("nickname", email.split("@")[0])
 
-        user = AuthService.get_or_create_oauth_user(
+        user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
@@ -708,7 +711,8 @@ async def naver_callback(code: str, state: str, db: Session = Depends(get_db)):
         redirect_url = (
             f"{settings.FRONTEND_URL}/auth-callback.html?"
             f"access_token={jwt_access_token}&"
-            f"refresh_token={jwt_refresh_token}"
+            f"refresh_token={jwt_refresh_token}&"
+            f"is_new_user={'1' if is_new_user else '0'}"
         )
 
         return RedirectResponse(url=redirect_url)

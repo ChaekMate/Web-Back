@@ -100,7 +100,7 @@ class AuthService:
         name: str,
         oauth_provider: str,
         oauth_id: str
-    ) -> User:
+    ) -> tuple[User, bool]:
         """
         OAuth 사용자 조회 또는 생성
         
@@ -125,7 +125,7 @@ class AuthService:
         )
         if oauth_user:
             print(f"✅ 기존 OAuth 사용자 로그인: {oauth_provider}/{oauth_id}")
-            return oauth_user
+            return oauth_user, False
 
         # 1. 이메일로 기존 사용자 확인
         user = db.query(User).filter(User.email == email.lower()).first()
@@ -141,7 +141,7 @@ class AuthService:
             else:
                 print(f"✅ 기존 OAuth 사용자 로그인: {email}")
             
-            return user
+            return user, False
         
         # 2. 새 사용자 생성
         # OAuth 사용자는 비밀번호가 없으므로 임의의 해시 생성
@@ -160,4 +160,4 @@ class AuthService:
         
         print(f"✅ 새 OAuth 사용자 생성: {email} ({oauth_provider})")
         
-        return new_user
+        return new_user, True
