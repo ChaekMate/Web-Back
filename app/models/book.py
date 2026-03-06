@@ -31,7 +31,7 @@ class Book(Base):
     
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     title = Column(String(500), nullable=False, index=True)
-    author = Column(String(200), nullable=False)
+    author = Column(String(200), nullable=False, index=True)
     publisher = Column(String(200))
     isbn = Column(String(20), unique=True, index=True)
     cover_image = Column(String(500))
@@ -44,10 +44,10 @@ class Book(Base):
     keywords = Column(String(500))
     is_popular = Column(Boolean, default=False, index=True)
     is_curator_pick = Column(Boolean, default=False, index=True)
-    published_date = Column(Date)
+    published_date = Column(Date, index=True)
     page_count = Column(Integer)
     created_at = Column(TIMESTAMP, server_default=func.now())
-    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+    updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), index=True)
     age_group = Column(String, nullable=True)
     
     # 제휴 링크

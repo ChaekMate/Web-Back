@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
@@ -24,6 +24,7 @@ from app.models.sentence_post import SentencePost
 from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
+from app.models.mypage_profile import MyPageProfile
 from app.services.ai_feature_service import AIFeatureService
 from app.services.notification_service import (
     create_follow_notification,
@@ -995,7 +996,110 @@ def toggle_follow_user(
     db.commit()
 
     followers_count = db.query(UserFollow).filter(UserFollow.following_id == user_id).count()
-    return {"success": True, "data": {"following": following, "followers_count": followers_count}}
+    following_count = db.query(UserFollow).filter(UserFollow.follower_id == user_id).count()
+    return {
+        "success": True,
+        "data": {"following": following, "followers_count": followers_count, "following_count": following_count},
+    }
+
+
+@router.get("/users/{user_id}/follow-summary")
+def get_follow_summary(
+    user_id: int,
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    followers_count = db.query(UserFollow).filter(UserFollow.following_id == user_id).count()
+    following_count = db.query(UserFollow).filter(UserFollow.follower_id == user_id).count()
+    return {"success": True, "data": {"followers_count": followers_count, "following_count": following_count}}
+
+
+def _build_follow_items(
+    rows: list[tuple[UserFollow, User, Optional[str]]],
+    request: Request,
+    db: Session,
+) -> list[dict]:
+    if not rows:
+        return []
+
+    user_ids = [user.id for _, user, _ in rows]
+    follower_count_rows = (
+        db.query(UserFollow.following_id, func.count(UserFollow.id).label("cnt"))
+        .filter(UserFollow.following_id.in_(user_ids))
+        .group_by(UserFollow.following_id)
+        .all()
+    )
+    follower_count_map = {int(row.following_id): int(row.cnt) for row in follower_count_rows}
+
+    items: list[dict] = []
+    for follow_row, user, avatar_url in rows:
+        items.append(
+            {
+                "user_id": user.id,
+                "name": f"@{(user.name or 'user').strip().replace(' ', '_').lower()}",
+                "avatar": to_public_image_url(request, avatar_url),
+                "followed_at": follow_row.created_at.isoformat() if follow_row.created_at else None,
+                "follower_count": follower_count_map.get(user.id, 0),
+            }
+        )
+    return items
+
+
+@router.get("/users/{user_id}/following")
+def get_user_following_list(
+    user_id: int,
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    total = db.query(UserFollow).filter(UserFollow.follower_id == user_id).count()
+    rows = (
+        db.query(UserFollow, User, MyPageProfile.avatar_url)
+        .join(User, User.id == UserFollow.following_id)
+        .outerjoin(MyPageProfile, MyPageProfile.user_id == User.id)
+        .filter(UserFollow.follower_id == user_id)
+        .order_by(UserFollow.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    items = _build_follow_items(rows, request, db)
+    return {"success": True, "data": {"items": items, "total": total}}
+
+
+@router.get("/users/{user_id}/followers")
+def get_user_follower_list(
+    user_id: int,
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    total = db.query(UserFollow).filter(UserFollow.following_id == user_id).count()
+    rows = (
+        db.query(UserFollow, User, MyPageProfile.avatar_url)
+        .join(User, User.id == UserFollow.follower_id)
+        .outerjoin(MyPageProfile, MyPageProfile.user_id == User.id)
+        .filter(UserFollow.following_id == user_id)
+        .order_by(UserFollow.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    items = _build_follow_items(rows, request, db)
+    return {"success": True, "data": {"items": items, "total": total}}
 
 
 @router.get("/users/{user_id}/follow-status")
@@ -1005,8 +1109,17 @@ def get_follow_status(
     current_user: User = Depends(get_current_user),
 ):
     followers_count = db.query(UserFollow).filter(UserFollow.following_id == user_id).count()
+    following_count = db.query(UserFollow).filter(UserFollow.follower_id == user_id).count()
     if current_user.id == user_id:
-        return {"success": True, "data": {"following": False, "followers_count": followers_count, "self": True}}
+        return {
+            "success": True,
+            "data": {
+                "following": False,
+                "followers_count": followers_count,
+                "following_count": following_count,
+                "self": True,
+            },
+        }
 
     following = (
         db.query(UserFollow)
@@ -1014,4 +1127,12 @@ def get_follow_status(
         .first()
         is not None
     )
-    return {"success": True, "data": {"following": following, "followers_count": followers_count, "self": False}}
+    return {
+        "success": True,
+        "data": {
+            "following": following,
+            "followers_count": followers_count,
+            "following_count": following_count,
+            "self": False,
+        },
+    }
