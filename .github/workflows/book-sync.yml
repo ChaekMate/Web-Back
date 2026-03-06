@@ -1,0 +1,60 @@
+name: Book Data Sync
+
+on:
+  schedule:
+    - cron: "0 18 * * *" # KST 03:00
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "refresh 또는 backfill"
+        required: true
+        default: "refresh"
+      target_total:
+        description: "backfill 시 목표 총 권수 (예: 5000)"
+        required: false
+        default: ""
+
+jobs:
+  sync-books:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+      NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate required env
+        run: |
+          test -n "$DATABASE_URL"
+          test -n "$NAVER_CLIENT_ID"
+          test -n "$NAVER_CLIENT_SECRET"
+
+      - name: Run refresh sync (scheduled)
+        if: github.event_name == 'schedule'
+        run: |
+          python scripts/run_book_sync_pipeline.py --mode refresh --max-pages-per-query 2
+
+      - name: Run manual sync
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          TARGET_TOTAL="${{ github.event.inputs.target_total }}"
+          if [ -n "$TARGET_TOTAL" ]; then
+            python scripts/run_book_sync_pipeline.py --mode "$MODE" --target-total "$TARGET_TOTAL"
+          else
+            python scripts/run_book_sync_pipeline.py --mode "$MODE"
+          fi

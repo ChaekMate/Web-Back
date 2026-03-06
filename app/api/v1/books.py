@@ -94,6 +94,15 @@ CATEGORY_TEXT_ALIASES = {
     "예술": ["art", "culture", "design"],
 }
 
+ALL_BOOK_CATEGORY_KEYWORDS = {
+    "novel": ["소설", "문학", "fiction", "novel", "시", "희곡", "아동", "어린이"],
+    "humanities": ["인문", "철학", "역사", "사회", "humanities", "history", "philosophy"],
+    "economics": ["경제", "경영", "자기계발", "business", "economics", "management"],
+    "science": ["과학", "기술", "공학", "science", "technology", "it", "ai", "컴퓨터"],
+    "art": ["예술", "디자인", "음악", "미술", "art", "design", "culture"],
+    "essay": ["에세이", "수필", "essay", "healing", "감성"],
+}
+
 
 def _build_curator_cache_key(limit: int) -> str:
     return f"curator_picks:limit:{limit}"
@@ -435,12 +444,61 @@ def build_category_match_filter(category_ids: List[int], category_names: List[st
 
 
 @router.get("/all")
-def get_all_books(db: Session = Depends(get_db)):
-    """전체 도서 목록 조회"""
-    books = db.query(Book).all()
+def get_all_books(
+    q: Optional[str] = Query(None, description="검색 키워드"),
+    category: str = Query("all", description="카테고리 키 (all|novel|humanities|economics|science|art|essay)"),
+    sort: str = Query("recent", pattern="^(recent|rating|price-low|price-high)$"),
+    page: int = Query(1, ge=1, description="페이지 번호"),
+    limit: int = Query(20, ge=1, le=100, description="페이지당 도서 개수"),
+    db: Session = Depends(get_db),
+):
+    """전체 도서 목록 조회 (페이징/필터/정렬 지원)"""
+    query = db.query(Book)
+
+    keyword = (q or "").strip()
+    if keyword:
+        query = query.filter(build_search_filter(keyword, "all"))
+
+    normalized_category = (category or "all").strip().lower()
+    if normalized_category != "all":
+        category_keywords = ALL_BOOK_CATEGORY_KEYWORDS.get(normalized_category, [])
+        if category_keywords:
+            category_conditions = []
+            for token in category_keywords:
+                like_pattern = f"%{token.lower()}%"
+                category_conditions.append(func.lower(func.coalesce(Book.category, "")).like(like_pattern))
+                category_conditions.append(func.lower(func.coalesce(Book.theme, "")).like(like_pattern))
+                category_conditions.append(func.lower(func.coalesce(Book.title, "")).like(like_pattern))
+            query = query.filter(or_(*category_conditions))
+
+    if sort == "recent":
+        query = query.order_by(Book.updated_at.desc(), Book.id.desc())
+    elif sort == "rating":
+        query = query.order_by(Book.rating.desc(), Book.id.desc())
+    elif sort == "price-low":
+        query = query.order_by(Book.price.asc().nullslast(), Book.id.desc())
+    else:
+        query = query.order_by(Book.price.desc().nullslast(), Book.id.desc())
+
+    total = query.count()
+    total_pages = (total + limit - 1) // limit if total else 0
+    offset = (page - 1) * limit
+    books = query.offset(offset).limit(limit).all()
+
     return {
         "success": True,
         "data": [serialize_book_summary(book) for book in books],
+        "pagination": {
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "total_pages": total_pages,
+        },
+        "filters": {
+            "q": keyword or None,
+            "category": normalized_category,
+            "sort": sort,
+        },
     }
 
 
