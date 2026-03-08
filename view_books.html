@@ -338,12 +338,14 @@
 
         // 테마 텍스트 변환
         function getThemeText(theme) {
+            const normalized = String(theme || '').trim().toLowerCase();
             const themeMap = {
                 'work': '업무',
                 'healing': '힐링',
-                'growth': '성장'
+                'growth': '성장',
+                'goals': '목표 달성'
             };
-            return themeMap[theme] || theme;
+            return themeMap[normalized] || '기타';
         }
 
         // 필터링
