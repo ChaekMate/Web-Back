@@ -17,12 +17,18 @@ class BetaSurveyResponse(BaseModel):
     id: int
     user_id: int
     nickname: str
+    user_name: Optional[str] = None
+    user_nickname: Optional[str] = None
     usage_level: BetaSurveyUsageLevel
     satisfaction: int
     opinion: str
     created_at: datetime
     updated_at: datetime
     user_email: Optional[str] = None
+    user_phone_number: Optional[str] = None
+    user_birth_date: Optional[str] = None
+    user_gender: Optional[str] = None
+    user_gender_label: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -38,4 +44,3 @@ class BetaSurveyStatsResponse(BaseModel):
     daily: int
     weekly: int
     first: int
-
