@@ -67,18 +67,92 @@ def init_db():
         UserTasteProfile,
         UserPersonalizationConsent,
         UserPhoneNumber,
-        PasswordResetCode,
         Notification,
         User,
         UserFollow,
         Wishlist,
         BetaSurvey,
+        AdminMemo,
+        AdminMemoComment,
     )
 
     # 테이블 생성
     Base.metadata.create_all(bind=engine)
 
+    _ensure_mypage_profile_columns()
+    _ensure_user_nickname_column()
     _ensure_notification_enum_values()
+
+
+def _ensure_mypage_profile_columns() -> None:
+    """
+    mypage_profiles 추가 컬럼을 기존 DB에 보강.
+    """
+    if not settings.DATABASE_URL.startswith("postgresql"):
+        return
+
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            birth_exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'mypage_profiles'
+                          AND column_name = 'birth_date'
+                    )
+                    """
+                )
+            ).scalar()
+            if not birth_exists:
+                conn.execute(text("ALTER TABLE mypage_profiles ADD COLUMN birth_date DATE"))
+
+            gender_exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'mypage_profiles'
+                          AND column_name = 'gender'
+                    )
+                    """
+                )
+            ).scalar()
+            if not gender_exists:
+                conn.execute(text("ALTER TABLE mypage_profiles ADD COLUMN gender VARCHAR(20)"))
+    except Exception as error:
+        print(f"⚠️ mypage_profiles 컬럼 보강 실패: {error}")
+
+
+def _ensure_user_nickname_column() -> None:
+    """
+    users.nickname 컬럼이 누락된 기존 DB를 보강.
+    """
+    if not settings.DATABASE_URL.startswith("postgresql"):
+        return
+
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'users'
+                          AND column_name = 'nickname'
+                    )
+                    """
+                )
+            ).scalar()
+            if exists:
+                return
+
+            conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(100)"))
+    except Exception as error:
+        print(f"⚠️ users.nickname 컬럼 보강 실패: {error}")
 
 
 def _ensure_notification_enum_values() -> None:

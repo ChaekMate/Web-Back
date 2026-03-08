@@ -19,12 +19,13 @@ from app.models.content_report import ContentReport
 from app.models.user_taste_profile import UserTasteProfile
 from app.models.user_personalization_consent import UserPersonalizationConsent
 from app.models.user_phone_number import UserPhoneNumber
-from app.models.password_reset_code import PasswordResetCode
 from app.models.notification import Notification
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.recommendation_failure_case import RecommendationFailureCase
 from app.models.beta_survey import BetaSurvey
+from app.models.admin_memo import AdminMemo
+from app.models.admin_memo_comment import AdminMemoComment
 
 __all__ = [
     "User",
@@ -48,10 +49,11 @@ __all__ = [
     "UserTasteProfile",
     "UserPersonalizationConsent",
     "UserPhoneNumber",
-    "PasswordResetCode",
     "Notification",
     "AIDiscussionSession",
     "CuratorPickSnapshot",
     "RecommendationFailureCase",
     "BetaSurvey",
+    "AdminMemo",
+    "AdminMemoComment",
 ]

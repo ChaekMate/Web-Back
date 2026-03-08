@@ -98,6 +98,7 @@ class AuthService:
         db: Session,
         email: str,
         name: str,
+        nickname: str | None,
         oauth_provider: str,
         oauth_id: str
     ) -> tuple[User, bool]:
@@ -124,6 +125,13 @@ class AuthService:
             .first()
         )
         if oauth_user:
+            updated = False
+            if nickname and oauth_user.nickname != nickname:
+                oauth_user.nickname = nickname
+                updated = True
+            if updated:
+                db.commit()
+                db.refresh(oauth_user)
             print(f"✅ 기존 OAuth 사용자 로그인: {oauth_provider}/{oauth_id}")
             return oauth_user, False
 
@@ -135,9 +143,16 @@ class AuthService:
             if not user.oauth_provider:
                 user.oauth_provider = oauth_provider
                 user.oauth_id = oauth_id
+                print(f"✅ 기존 사용자에 OAuth 정보 추가: {email}")
+            if nickname and user.nickname != nickname:
+                user.nickname = nickname
+            if not user.nickname and name:
+                user.nickname = name
+            if not user.name and name:
+                user.name = name
+            if not user.oauth_provider or nickname:
                 db.commit()
                 db.refresh(user)
-                print(f"✅ 기존 사용자에 OAuth 정보 추가: {email}")
             else:
                 print(f"✅ 기존 OAuth 사용자 로그인: {email}")
             
@@ -148,6 +163,7 @@ class AuthService:
         new_user = User(
             email=email.lower(),
             name=name,
+            nickname=nickname or name,
             oauth_provider=oauth_provider,
             oauth_id=oauth_id,
             hashed_password=get_password_hash(f"oauth_{oauth_provider}_{oauth_id}"),

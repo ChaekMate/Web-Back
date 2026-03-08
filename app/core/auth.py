@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from typing import Optional
 
 from app.core.config import settings
+from app.core.admin import apply_super_admin_flag
 from app.core.database import get_db
 from app.models.user import User
 
@@ -66,7 +67,7 @@ def get_current_user(
             detail="Inactive user"
         )
     
-    return user
+    return apply_super_admin_flag(user)
 
 
 def get_current_user_optional(
@@ -99,7 +100,8 @@ def require_admin(current_user: User = Depends(get_current_user)) -> User:
     Raises:
         HTTPException: 관리자가 아닌 경우 403 에러
     """
-    if not current_user.is_admin:
+    current_user = apply_super_admin_flag(current_user)
+    if not current_user or not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="관리자 권한이 필요합니다."

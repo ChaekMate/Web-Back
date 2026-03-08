@@ -11,12 +11,13 @@ from sqlalchemy.orm import Session
 import bcrypt
 
 from app.core.config import settings
+from app.core.admin import apply_super_admin_flag
 from app.core.database import get_db
 from app.models.user import User
 
 
 # OAuth2 스킴
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/google")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -117,7 +118,7 @@ def get_current_user(
             detail="비활성화된 계정입니다."
         )
     
-    return user
+    return apply_super_admin_flag(user)
 
 
 def require_admin(current_user: User = Depends(get_current_user)) -> User:
@@ -139,7 +140,8 @@ def require_admin(current_user: User = Depends(get_current_user)) -> User:
             # 관리자만 접근 가능한 엔드포인트
             pass
     """
-    if not current_user.is_admin:
+    current_user = apply_super_admin_flag(current_user)
+    if not current_user or not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="관리자 권한이 필요합니다."
