@@ -1,7 +1,7 @@
 """
 고객센터 문의 스키마
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
 from datetime import datetime
 from app.models.inquiry import InquiryCategory, InquiryStatus
@@ -30,6 +30,8 @@ class InquiryStatusUpdate(BaseModel):
 # 문의 응답
 class InquiryResponse(BaseModel):
     """문의 응답"""
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     user_id: int
     category: InquiryCategory
@@ -44,10 +46,6 @@ class InquiryResponse(BaseModel):
     # 사용자 정보 추가 (관리자용)
     user_email: Optional[str] = None
 
-    class Config:
-        from_attributes = True
-
-
 # 문의 목록 응답
 class InquiryListResponse(BaseModel):
     """문의 목록 응답"""
@@ -58,6 +56,8 @@ class InquiryListResponse(BaseModel):
 # 문의 미리보기 (목록용)
 class InquiryPreview(BaseModel):
     """문의 미리보기"""
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     category: InquiryCategory
     title: str
@@ -65,5 +65,3 @@ class InquiryPreview(BaseModel):
     created_at: datetime
     preview: str  # 내용 일부
     
-    class Config:
-        from_attributes = True

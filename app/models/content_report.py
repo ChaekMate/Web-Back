@@ -38,8 +38,7 @@ class ContentReport(Base):
     created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    reporter = relationship("User")
+    reporter = relationship("User", back_populates="content_reports")
 
     def __repr__(self):
         return f"<ContentReport(id={self.id}, target={self.target_type}:{self.target_id}, status={self.status})>"
-

@@ -47,10 +47,12 @@ class User(Base):
     )
     review_comments = relationship(
         "BookReviewComment",
+        back_populates="user",
         cascade="all, delete-orphan",
     )
     content_reports = relationship(
         "ContentReport",
+        back_populates="reporter",
         cascade="all, delete-orphan",
     )
     notifications = relationship(

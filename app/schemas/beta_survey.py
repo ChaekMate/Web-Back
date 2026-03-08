@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.beta_survey import BetaSurveyUsageLevel
 
@@ -14,6 +14,8 @@ class BetaSurveyCreate(BaseModel):
 
 
 class BetaSurveyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     user_id: int
     nickname: str
@@ -29,10 +31,6 @@ class BetaSurveyResponse(BaseModel):
     user_birth_date: Optional[str] = None
     user_gender: Optional[str] = None
     user_gender_label: Optional[str] = None
-
-    class Config:
-        from_attributes = True
-
 
 class BetaSurveyListResponse(BaseModel):
     total: int

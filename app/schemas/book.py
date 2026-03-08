@@ -1,10 +1,12 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List, Dict
 from datetime import date, datetime
 
 
 class BookBase(BaseModel):
     """도서 기본 정보"""
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     title: str
     author: str
@@ -13,12 +15,10 @@ class BookBase(BaseModel):
     price: Optional[int] = None
     rating: Optional[float] = 0.0
     
-    class Config:
-        from_attributes = True
-
-
 class BookDetail(BookBase):
     """도서 상세 정보"""
+    model_config = ConfigDict(from_attributes=True)
+
     isbn: Optional[str] = None
     description: Optional[str] = None
     review_count: int = 0
@@ -32,9 +32,6 @@ class BookDetail(BookBase):
     purchase_links: Optional[Dict[str, Optional[str]]] = None
     
     created_at: datetime
-    
-    class Config:
-        from_attributes = True
     
     # ✨ ORM 객체에서 변환 시 제휴 링크 자동 생성
     @classmethod

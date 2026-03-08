@@ -55,6 +55,7 @@ class BookReview(Base):
     )
     comments = relationship(
         "BookReviewComment",
+        back_populates="review",
         cascade="all, delete-orphan",
     )
 

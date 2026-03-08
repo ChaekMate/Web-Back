@@ -24,8 +24,10 @@ from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.recommendation_failure_case import RecommendationFailureCase
 from app.models.beta_survey import BetaSurvey
+from app.models.beta_access_code import BetaAccessCode
 from app.models.admin_memo import AdminMemo
 from app.models.admin_memo_comment import AdminMemoComment
+from app.models.audit_log import AuditLog
 
 __all__ = [
     "User",
@@ -54,6 +56,8 @@ __all__ = [
     "CuratorPickSnapshot",
     "RecommendationFailureCase",
     "BetaSurvey",
+    "BetaAccessCode",
     "AdminMemo",
     "AdminMemoComment",
+    "AuditLog",
 ]

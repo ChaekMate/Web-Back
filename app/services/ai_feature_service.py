@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import requests
 from sqlalchemy.orm import Session
 
+from app.core.http_client import SSRFProtectionError, validate_outbound_url
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.book import Book
 
@@ -1443,9 +1444,11 @@ class AIFeatureService:
     @staticmethod
     def _fetch_page_text(url: str, timeout_seconds: float = 4.0) -> str:
         try:
+            safe_url = validate_outbound_url(url)
             response = requests.get(
-                url,
+                safe_url,
                 timeout=timeout_seconds,
+                allow_redirects=False,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1463,6 +1466,8 @@ class AIFeatureService:
             text = re.sub(r"&nbsp;|&#160;", " ", text)
             text = re.sub(r"\s+", " ", text).strip()
             return text[:2400]
+        except SSRFProtectionError:
+            return ""
         except Exception:
             return ""
 

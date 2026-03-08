@@ -26,10 +26,9 @@ class BookReviewComment(Base):
     created_at = Column(TIMESTAMP, server_default=func.now(), nullable=False)
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    review = relationship("BookReview")
-    user = relationship("User")
+    review = relationship("BookReview", back_populates="comments")
+    user = relationship("User", back_populates="review_comments")
     parent_comment = relationship("BookReviewComment", remote_side=[id], uselist=False)
 
     def __repr__(self):
         return f"<BookReviewComment(id={self.id}, review_id={self.review_id}, user_id={self.user_id})>"
-

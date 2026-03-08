@@ -5,7 +5,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.content_report import ContentReportStatus, ContentReportTargetType
 
@@ -22,6 +22,8 @@ class ContentReportStatusUpdateRequest(BaseModel):
 
 
 class ContentReportResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     reporter_id: int
     target_type: ContentReportTargetType
@@ -32,11 +34,6 @@ class ContentReportResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
-
-
 class ContentReportListResponse(BaseModel):
     total: int
     items: list[ContentReportResponse]
-
