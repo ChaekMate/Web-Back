@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models.notification import Notification, NotificationType
 from app.models.user import User
+from app.core.admin import SUPER_ADMIN_EMAILS
 
 
 def shorten_text(value: str, max_length: int = 80) -> str:
@@ -65,7 +66,8 @@ def resolve_notification_prefix(notification_type: NotificationType) -> str:
 def get_admin_user_ids(db: Session) -> list[int]:
     rows = (
         db.query(User.id)
-        .filter(User.is_admin == True, User.is_active == True)  # noqa: E712
+        .filter(User.is_active == True)  # noqa: E712
+        .filter((User.is_admin == True) | (User.email.in_(list(SUPER_ADMIN_EMAILS))))  # noqa: E712
         .all()
     )
     return [row[0] for row in rows]
@@ -158,7 +160,7 @@ def _notify_admins(
     notification_type: NotificationType,
     title: str,
     message: str,
-    target_url: str | None = "/manager.html",
+    target_url: str | None = "/erp.html",
     dedupe_minutes: int = 0,
 ) -> int:
     admin_ids = get_admin_user_ids(db)
@@ -498,7 +500,7 @@ def create_admin_report_received_notification(
         notification_type=NotificationType.admin_report_received,
         title="신고가 접수되었습니다",
         message=f"신고 #{report_id} | 대상: {target_type}#{target_id} | 사유: {shorten_text(reason, 40)}",
-        target_url="/manager.html",
+        target_url="/erp.html",
     )
 
 
@@ -518,7 +520,7 @@ def maybe_notify_admin_inquiry_backlog(
         notification_type=NotificationType.admin_inquiry_backlog,
         title="미처리 문의가 누적되고 있습니다",
         message=f"답변 대기 문의 {pending_count}건",
-        target_url="/manager.html",
+        target_url="/erp.html",
         dedupe_minutes=60,
     )
 
@@ -535,7 +537,7 @@ def create_admin_delivery_failed_notification(
         notification_type=NotificationType.admin_notification_delivery_failed,
         title="알림 발송 실패 감지",
         message=f"실패 건수: {failed_count}건",
-        target_url="/manager.html",
+        target_url="/erp.html",
         dedupe_minutes=30,
     )
 
@@ -552,6 +554,6 @@ def create_admin_queue_backlog_notification(
         notification_type=NotificationType.admin_notification_queue_backlog,
         title="알림 큐 적체 가능성 감지",
         message=f"대상 사용자 수: {queue_size}명",
-        target_url="/manager.html",
+        target_url="/erp.html",
         dedupe_minutes=30,
     )

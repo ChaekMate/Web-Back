@@ -63,7 +63,23 @@ def get_all_beta_surveys_admin(
     surveys = query.order_by(BetaSurvey.created_at.desc()).offset(skip).limit(limit).all()
 
     for survey in surveys:
+        profile = survey.user.mypage_profile if survey.user else None
+        phone_row = survey.user.phone_number_row if survey.user else None
         survey.user_email = survey.user.email if survey.user else None
+        survey.user_name = survey.user.name if survey.user else None
+        survey.user_nickname = survey.user.nickname if survey.user else None
+        survey.user_phone_number = phone_row.phone_number if phone_row else None
+        survey.user_birth_date = profile.birth_date.isoformat() if profile and profile.birth_date else None
+        survey.user_gender = profile.gender if profile else None
+        survey.user_gender_label = (
+            {
+                "male": "남성",
+                "female": "여성",
+                "other": "기타",
+            }.get((profile.gender or "").strip().lower(), profile.gender)
+            if profile and profile.gender
+            else None
+        )
 
     return BetaSurveyListResponse(total=total, surveys=surveys)
 
@@ -79,4 +95,3 @@ def get_beta_survey_stats_admin(
     first = db.query(func.count(BetaSurvey.id)).filter(BetaSurvey.usage_level == BetaSurveyUsageLevel.first).scalar() or 0
 
     return BetaSurveyStatsResponse(total=total, daily=daily, weekly=weekly, first=first)
-

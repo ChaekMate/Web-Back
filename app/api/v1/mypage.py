@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 from typing import Any, Dict, List
@@ -19,6 +20,7 @@ from app.models.sentence_post import SentencePost
 from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
 from app.models.user_follow import UserFollow
+from app.models.user_phone_number import UserPhoneNumber
 from app.models.wishlist import Wishlist
 from app.services.personalization_consent_service import (
     PersonalizationConsentService,
@@ -32,10 +34,15 @@ DEFAULT_PROFILE_IMAGE = (
     "/src/images/default-profile.svg"
 )
 PROFILE_UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent.parent / "static" / "profile-images"
+ALLOWED_PROFILE_GENDERS = {"male", "female"}
 
 
 class ProfileUpdateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    nickname: str | None = Field(default=None, max_length=100)
+    phone_number: str | None = Field(default=None, max_length=20)
+    birth_date: date
+    gender: str = Field(..., min_length=1, max_length=20)
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -90,6 +97,32 @@ def normalize_avatar_url(avatar_url: str | None) -> str:
     if "via.placeholder.com" in avatar_url:
         return DEFAULT_PROFILE_IMAGE
     return avatar_url
+
+
+def normalize_phone_number(phone_number: str | None) -> str | None:
+    raw = (phone_number or "").strip()
+    if not raw:
+        return None
+
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) < 9 or len(digits) > 15:
+        raise HTTPException(status_code=400, detail="전화번호 형식이 올바르지 않습니다.")
+    return digits
+
+
+def normalize_gender(gender: str | None) -> str:
+    value = (gender or "").strip().lower()
+    if value not in ALLOWED_PROFILE_GENDERS:
+        raise HTTPException(status_code=400, detail="성별 값이 올바르지 않습니다.")
+    return value
+
+
+def is_required_profile_complete(user: User, profile: MyPageProfile | None) -> bool:
+    if not (user.name or "").strip():
+        return False
+    if not profile or not profile.birth_date:
+        return False
+    return (profile.gender or "").strip().lower() in ALLOWED_PROFILE_GENDERS
 
 
 def to_public_image_url(request: Request, avatar_url: str) -> str:
@@ -313,7 +346,12 @@ def get_mypage_overview(
             "profile": {
                 "id": current_user.id,
                 "name": current_user.name,
+                "nickname": current_user.nickname,
                 "email": current_user.email,
+                "phone_number": current_user.phone_number_row.phone_number if current_user.phone_number_row else None,
+                "birth_date": user_profile.birth_date.isoformat() if user_profile.birth_date else None,
+                "gender": user_profile.gender,
+                "profile_completed": is_required_profile_complete(current_user, user_profile),
                 "profile_image": to_public_image_url(request, user_profile.avatar_url or ""),
                 "joined_at": current_user.created_at.isoformat()
                 if current_user.created_at
@@ -432,9 +470,36 @@ def update_mypage_profile(
     if not current_user.name:
         raise HTTPException(status_code=400, detail="이름은 비어 있을 수 없습니다.")
 
+    current_user.nickname = (request.nickname or "").strip() or None
+    normalized_phone = normalize_phone_number(request.phone_number)
+    normalized_gender = normalize_gender(request.gender)
+    user_profile = get_or_create_user_profile(db, current_user.id)
+    user_profile.birth_date = request.birth_date
+    user_profile.gender = normalized_gender
+
+    phone_row = db.query(UserPhoneNumber).filter(UserPhoneNumber.user_id == current_user.id).first()
+    if normalized_phone:
+        duplicate_phone = (
+            db.query(UserPhoneNumber)
+            .filter(UserPhoneNumber.phone_number == normalized_phone)
+            .filter(UserPhoneNumber.user_id != current_user.id)
+            .first()
+        )
+        if duplicate_phone:
+            raise HTTPException(status_code=400, detail="이미 사용 중인 전화번호입니다.")
+
+        if phone_row:
+            phone_row.phone_number = normalized_phone
+        else:
+            db.add(UserPhoneNumber(user_id=current_user.id, phone_number=normalized_phone))
+    elif phone_row:
+        db.delete(phone_row)
+
     db.add(current_user)
+    db.add(user_profile)
     db.commit()
     db.refresh(current_user)
+    db.refresh(user_profile)
 
     return {
         "success": True,
@@ -442,7 +507,11 @@ def update_mypage_profile(
         "data": {
             "id": current_user.id,
             "name": current_user.name,
+            "nickname": current_user.nickname,
             "email": current_user.email,
+            "phone_number": normalized_phone,
+            "birth_date": user_profile.birth_date.isoformat() if user_profile.birth_date else None,
+            "gender": user_profile.gender,
         },
     }
 

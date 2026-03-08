@@ -1,8 +1,8 @@
 """
-인증 API 엔드포인트 (소셜 로그인 포함)
+인증 API 엔드포인트 (소셜 로그인 전용)
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
@@ -13,20 +13,13 @@ from jose import jwt, JWTError
 from pydantic import BaseModel, EmailStr
 
 from app.core.database import get_db
+from app.core.admin import apply_super_admin_flag
 from app.core.security import create_access_token, create_refresh_token
 from app.core.config import settings
 from app.schemas.auth import (
-    SignupRequest,
-    SignupResponse,
-    LoginRequest,
     RefreshTokenRequest,
     TokenResponse,
     UserResponse,
-    PasswordResetRequest,
-    PasswordResetRequestResponse,
-    PasswordResetVerifyRequest,
-    PasswordResetVerifyResponse,
-    PasswordResetConfirmRequest,
     MessageResponse,
 )
 from app.services.auth_service import AuthService
@@ -88,33 +81,6 @@ def _normalize_bearer_token(raw_token: str) -> str:
     return token
 
 
-# ==================== 기존 엔드포인트 ====================
-
-
-@router.post(
-    "/register", response_model=SignupResponse, status_code=status.HTTP_201_CREATED
-)
-def register(request: SignupRequest, db: Session = Depends(get_db)):
-    """
-    로컬 회원가입 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="로컬 회원가입이 비활성화되었습니다. Google, Kakao, Naver 소셜 로그인을 이용해주세요.",
-    )
-
-
-@router.post("/login", response_model=TokenResponse)
-def login(request: LoginRequest, db: Session = Depends(get_db)):
-    """
-    로컬 로그인 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="로컬 로그인이 비활성화되었습니다. Google, Kakao, Naver 소셜 로그인을 이용해주세요.",
-    )
-
-
 @router.post("/refresh", response_model=TokenResponse)
 def refresh_access_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
     """
@@ -164,71 +130,6 @@ def refresh_access_token(request: RefreshTokenRequest, db: Session = Depends(get
         access_token=access_token,
         refresh_token=refresh_token,
         token_type="bearer",
-    )
-
-
-@router.get("/check-email")
-def check_email(
-    email: str = Query(..., description="확인할 이메일 주소"),
-    db: Session = Depends(get_db),
-):
-    """
-    로컬 이메일 회원가입 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="이메일 회원가입이 비활성화되어 중복 확인을 지원하지 않습니다.",
-    )
-
-
-@router.post(
-    "/password-reset/request",
-    response_model=PasswordResetRequestResponse,
-)
-def request_password_reset_code(
-    payload: PasswordResetRequest,
-    db: Session = Depends(get_db),
-):
-    """
-    로컬 비밀번호 재설정 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="로컬 비밀번호 재설정이 비활성화되었습니다. 소셜 로그인으로 이용해주세요.",
-    )
-
-
-@router.post(
-    "/password-reset/verify",
-    response_model=PasswordResetVerifyResponse,
-)
-def verify_password_reset_code(
-    payload: PasswordResetVerifyRequest,
-    db: Session = Depends(get_db),
-):
-    """
-    로컬 비밀번호 재설정 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="로컬 비밀번호 재설정이 비활성화되었습니다. 소셜 로그인으로 이용해주세요.",
-    )
-
-
-@router.post(
-    "/password-reset/confirm",
-    response_model=MessageResponse,
-)
-def confirm_password_reset(
-    payload: PasswordResetConfirmRequest,
-    db: Session = Depends(get_db),
-):
-    """
-    로컬 비밀번호 재설정 비활성화 (소셜 로그인 전용)
-    """
-    raise HTTPException(
-        status_code=status.HTTP_410_GONE,
-        detail="로컬 비밀번호 재설정이 비활성화되었습니다. 소셜 로그인으로 이용해주세요.",
     )
 
 
@@ -326,11 +227,13 @@ async def google_callback(code: str, db: Session = Depends(get_db)):
         # 3. DB에서 사용자 확인 또는 생성
         email = user_data["email"]
         name = user_data.get("name", email.split("@")[0])
+        nickname = user_data.get("given_name") or name
 
         user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
+            nickname=nickname,
             oauth_provider="google",
             oauth_id=user_data["id"],
         )
@@ -507,12 +410,14 @@ async def kakao_callback(
             )
 
         profile = kakao_account.get("profile", {})
-        name = profile.get("nickname", email.split("@")[0])
+        nickname = profile.get("nickname", email.split("@")[0])
+        name = kakao_account.get("name") or nickname
 
         user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
+            nickname=nickname,
             oauth_provider="kakao",
             oauth_id=kakao_oauth_id,
         )
@@ -594,6 +499,7 @@ def complete_social_signup(request: SocialCompleteRequest, db: Session = Depends
         db=db,
         email=email,
         name=name,
+        nickname=name,
         oauth_provider=oauth_provider,
         oauth_id=oauth_id,
     )
@@ -645,6 +551,7 @@ async def naver_login():
 @router.get("/me", response_model=UserResponse)
 def get_current_user_info(current_user: User = Depends(get_current_user)):
     """현재 로그인한 사용자 정보 조회"""
+    current_user = apply_super_admin_flag(current_user)
     return current_user
 
 
@@ -693,12 +600,14 @@ async def naver_callback(code: str, state: str, db: Session = Depends(get_db)):
                 detail="Email not provided by Naver",
             )
 
-        name = response.get("name") or response.get("nickname", email.split("@")[0])
+        nickname = response.get("nickname") or email.split("@")[0]
+        name = response.get("name") or nickname
 
         user, is_new_user = AuthService.get_or_create_oauth_user(
             db=db,
             email=email,
             name=name,
+            nickname=nickname,
             oauth_provider="naver",
             oauth_id=response["id"],
         )
