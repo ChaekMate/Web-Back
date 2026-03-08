@@ -2,169 +2,196 @@
 보안 관련 유틸리티
 """
 
-from datetime import datetime, timedelta
-from typing import Optional
-from jose import jwt, JWTError
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy.orm import Session
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+import secrets
+import uuid
+
 import bcrypt
+from fastapi import Request, Response
+import jwt
+from jwt import PyJWTError as JWTError
 
 from app.core.config import settings
-from app.core.admin import apply_super_admin_flag
-from app.core.database import get_db
-from app.models.user import User
-
-
-# OAuth2 스킴
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/google")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """
-    비밀번호 검증
-    """
-    return bcrypt.checkpw(
-        plain_password.encode('utf-8'),
-        hashed_password.encode('utf-8')
-    )
+    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
 
 
 def get_password_hash(password: str) -> str:
-    """
-    비밀번호 해싱
-    """
     salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
-    return hashed.decode('utf-8')
+    hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+    return hashed.decode("utf-8")
 
 
-def create_access_token(data: dict, expires_delta: timedelta = None):
-    """
-    액세스 토큰 생성
-    """
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.utcnow() + expires_delta
-    else:
-        expire = datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
-    
-    to_encode.update({"exp": expire, "token_type": "access"})
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-    return encoded_jwt
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def create_refresh_token(data: dict):
-    """
-    리프레시 토큰 생성
-    """
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-    
-    to_encode.update({"exp": expire, "token_type": "refresh"})
-    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-    return encoded_jwt
+def _normalize_token(token: str | None) -> str:
+    raw = (token or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    return raw
 
 
-def decode_access_token(token: str) -> Optional[dict]:
-    """
-    액세스 토큰 디코드
-    """
+def create_token(
+    data: dict[str, Any],
+    *,
+    token_type: str,
+    expires_delta: timedelta,
+) -> str:
+    issued_at = _now_utc()
+    payload = data.copy()
+    payload.setdefault("tenant_id", settings.DEFAULT_TENANT_ID)
+    payload.update(
+        {
+            "exp": issued_at + expires_delta,
+            "iat": int(issued_at.timestamp()),
+            "jti": uuid.uuid4().hex,
+            "token_type": token_type,
+        }
+    )
+    return jwt.encode(
+        payload,
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+        headers={"kid": settings.JWT_ACTIVE_KID},
+    )
+
+
+def create_access_token(data: dict[str, Any], expires_delta: timedelta | None = None) -> str:
+    return create_token(
+        data,
+        token_type="access",
+        expires_delta=expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+
+
+def create_refresh_token(data: dict[str, Any]) -> str:
+    return create_token(
+        data,
+        token_type="refresh",
+        expires_delta=timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+    )
+
+
+def decode_token(token: str, *, expected_token_type: str | None = None) -> dict[str, Any]:
+    normalized = _normalize_token(token)
+    if not normalized:
+        raise JWTError("empty token")
+
+    last_error: Exception | None = None
+    for key in settings.all_jwt_keys:
+        try:
+            payload = jwt.decode(normalized, key, algorithms=[settings.ALGORITHM])
+            token_type = str(payload.get("token_type") or payload.get("type") or "").strip().lower()
+            if expected_token_type and token_type != expected_token_type:
+                raise JWTError("invalid token type")
+            return payload
+        except JWTError as error:
+            last_error = error
+            continue
+
+    if last_error:
+        raise last_error
+    raise JWTError("token decode failed")
+
+
+def decode_access_token(token: str) -> Optional[dict[str, Any]]:
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        return payload
+        return decode_token(token, expected_token_type="access")
     except JWTError:
         return None
 
 
-def get_current_user(
-    token: str = Depends(oauth2_scheme),
-    db: Session = Depends(get_db)
-) -> User:
-    """
-    현재 로그인한 사용자 가져오기
-    
-    Args:
-        token: JWT 액세스 토큰
-        db: 데이터베이스 세션
-        
-    Returns:
-        User: 현재 사용자 객체
-        
-    Raises:
-        HTTPException: 인증 실패 시 401 에러
-    """
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="인증 정보를 확인할 수 없습니다.",
-        headers={"WWW-Authenticate": "Bearer"},
+def generate_csrf_token() -> str:
+    return secrets.token_urlsafe(settings.CSRF_TOKEN_BYTES)
+
+
+def _build_cookie_kwargs(max_age: int | None = None, httponly: bool = True) -> dict[str, Any]:
+    return {
+        "httponly": httponly,
+        "secure": settings.COOKIE_SECURE,
+        "samesite": settings.COOKIE_SAMESITE,
+        "domain": settings.COOKIE_DOMAIN,
+        "path": "/",
+        "max_age": max_age,
+    }
+
+
+def set_auth_cookies(
+    response: Response,
+    *,
+    access_token: str,
+    refresh_token: str,
+    csrf_token: str | None = None,
+) -> str:
+    csrf = csrf_token or generate_csrf_token()
+    response.set_cookie(
+        settings.ACCESS_COOKIE_NAME,
+        access_token,
+        **_build_cookie_kwargs(max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60),
     )
-    
-    payload = decode_access_token(token)
-    if payload is None:
-        raise credentials_exception
-    
-    user_id: int = payload.get("sub")
-    if user_id is None:
-        raise credentials_exception
-    
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise credentials_exception
-    
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="비활성화된 계정입니다."
+    response.set_cookie(
+        settings.REFRESH_COOKIE_NAME,
+        refresh_token,
+        **_build_cookie_kwargs(max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60),
+    )
+    response.set_cookie(
+        settings.CSRF_COOKIE_NAME,
+        csrf,
+        **_build_cookie_kwargs(max_age=settings.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60, httponly=False),
+    )
+    return csrf
+
+
+def clear_auth_cookies(response: Response) -> None:
+    for name in (settings.ACCESS_COOKIE_NAME, settings.REFRESH_COOKIE_NAME, settings.CSRF_COOKIE_NAME):
+        response.delete_cookie(
+            name,
+            domain=settings.COOKIE_DOMAIN,
+            path="/",
+            secure=settings.COOKIE_SECURE,
+            samesite=settings.COOKIE_SAMESITE,
         )
-    
-    return apply_super_admin_flag(user)
 
 
-def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    """
-    관리자 권한 확인
-    
-    Args:
-        current_user: 현재 로그인한 사용자
-        
-    Returns:
-        User: 관리자 사용자 객체
-        
-    Raises:
-        HTTPException: 관리자가 아닌 경우 403 에러
-        
-    Usage:
-        @app.get("/admin/users")
-        def get_all_users(admin: User = Depends(require_admin)):
-            # 관리자만 접근 가능한 엔드포인트
-            pass
-    """
-    current_user = apply_super_admin_flag(current_user)
-    if not current_user or not current_user.is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="관리자 권한이 필요합니다."
-        )
-    return current_user
+def set_oauth_state_cookie(response: Response, provider: str, state: str) -> None:
+    response.set_cookie(
+        f"{settings.OAUTH_STATE_COOKIE_PREFIX}_{provider}",
+        state,
+        **_build_cookie_kwargs(max_age=600, httponly=True),
+    )
 
 
-def get_current_active_user(current_user: User = Depends(get_current_user)) -> User:
-    """
-    현재 활성화된 사용자 가져오기 (선택적 사용)
-    
-    Args:
-        current_user: 현재 로그인한 사용자
-        
-    Returns:
-        User: 활성화된 사용자 객체
-        
-    Raises:
-        HTTPException: 비활성화된 계정인 경우 403 에러
-    """
-    if not current_user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="비활성화된 계정입니다."
-        )
-    return current_user
+def consume_oauth_state(request: Request, response: Response, provider: str, state: str | None) -> bool:
+    cookie_name = f"{settings.OAUTH_STATE_COOKIE_PREFIX}_{provider}"
+    expected_state = request.cookies.get(cookie_name)
+    response.delete_cookie(
+        cookie_name,
+        domain=settings.COOKIE_DOMAIN,
+        path="/",
+        secure=settings.COOKIE_SECURE,
+        samesite=settings.COOKIE_SAMESITE,
+    )
+    return bool(expected_state and state and secrets.compare_digest(expected_state, state))
+
+
+def get_request_access_token(request: Request) -> str | None:
+    authorization = request.headers.get("Authorization")
+    if authorization:
+        token = _normalize_token(authorization)
+        return token or None
+    cookie_token = request.cookies.get(settings.ACCESS_COOKIE_NAME)
+    return _normalize_token(cookie_token) or None
+
+
+def get_request_refresh_token(request: Request, refresh_token_from_body: str | None = None) -> str | None:
+    if refresh_token_from_body:
+        token = _normalize_token(refresh_token_from_body)
+        if token:
+            return token
+    cookie_token = request.cookies.get(settings.REFRESH_COOKIE_NAME)
+    return _normalize_token(cookie_token) or None

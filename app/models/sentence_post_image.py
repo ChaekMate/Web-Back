@@ -21,7 +21,7 @@ class SentencePostImage(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    post = relationship("SentencePost")
+    post = relationship("SentencePost", back_populates="post_image")
 
     def __repr__(self):
         return f"<SentencePostImage(id={self.id}, post_id={self.post_id})>"

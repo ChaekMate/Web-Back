@@ -1,4 +1,5 @@
 import json
+import secrets
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -12,6 +13,7 @@ from app.core.database import get_db
 from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.admin_memo import AdminMemo
 from app.models.admin_memo_comment import AdminMemoComment
+from app.models.beta_access_code import BetaAccessCode
 from app.models.book import Book
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.mypage_setting import MyPageSetting
@@ -29,6 +31,7 @@ router = APIRouter(prefix="/api/v1/admin/erp", tags=["erp"])
 
 TOKEN_CHAR_DIVISOR = 2
 ESTIMATED_KRW_PER_MILLION_TOKENS = 1620
+BETA_ACCESS_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -78,6 +81,60 @@ def _serialize_admin_memo(memo: AdminMemo) -> dict[str, Any]:
         },
         "comments": [_serialize_admin_memo_comment(comment) for comment in memo.comments],
     }
+
+
+def _serialize_beta_access_code(row: BetaAccessCode) -> dict[str, Any]:
+    remaining_uses = None
+    if row.max_uses is not None:
+        remaining_uses = max(int(row.max_uses) - int(row.used_count or 0), 0)
+
+    is_expired = bool(row.expires_at and row.expires_at < datetime.utcnow())
+    creator = _serialize_user_identity(row.created_by_user)
+
+    return {
+        "id": int(row.id),
+        "code": row.code,
+        "label": row.label,
+        "description": row.description,
+        "max_uses": int(row.max_uses) if row.max_uses is not None else None,
+        "used_count": int(row.used_count or 0),
+        "remaining_uses": remaining_uses,
+        "is_active": bool(row.is_active),
+        "is_expired": is_expired,
+        "expires_at": _iso(row.expires_at),
+        "last_used_at": _iso(row.last_used_at),
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+        "created_by": {
+            "id": creator["id"],
+            "name": creator["name"],
+            "nickname": creator["nickname"],
+            "email": creator["email"],
+        },
+    }
+
+
+def _generate_beta_access_code(db: Session, length: int = 8) -> str:
+    for _ in range(20):
+        code = "".join(secrets.choice(BETA_ACCESS_CODE_ALPHABET) for _ in range(length))
+        exists = db.query(BetaAccessCode.id).filter(BetaAccessCode.code == code).first()
+        if not exists:
+            return code
+    raise HTTPException(status_code=500, detail="베타 코드 생성에 실패했습니다.")
+
+
+def _parse_optional_datetime(raw_value: str | None) -> datetime | None:
+    value = (raw_value or "").strip()
+    if not value:
+        return None
+    try:
+        normalized = value.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        return parsed
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="만료 일시 형식이 올바르지 않습니다.") from error
 
 
 def _parse_int_list(raw: str | None) -> list[int]:
@@ -1429,6 +1486,100 @@ def get_erp_notes(
     )
     return {
         "notes": [_serialize_admin_memo(row) for row in rows],
+    }
+
+
+@router.get("/beta-access-codes")
+def get_beta_access_codes(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    del current_user
+
+    rows = (
+        db.query(BetaAccessCode)
+        .options(joinedload(BetaAccessCode.created_by_user))
+        .order_by(BetaAccessCode.created_at.desc(), BetaAccessCode.id.desc())
+        .limit(60)
+        .all()
+    )
+    return {
+        "codes": [_serialize_beta_access_code(row) for row in rows],
+    }
+
+
+@router.post("/beta-access-codes")
+def create_beta_access_code(
+    payload: dict[str, Any],
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    raw_code = (str(payload.get("code") or "")).strip().upper()
+    if not raw_code:
+        raise HTTPException(status_code=400, detail="생성할 베타 코드를 입력해주세요.")
+    if len(raw_code) < 4 or len(raw_code) > 32:
+        raise HTTPException(status_code=400, detail="베타 코드는 4자 이상 32자 이하로 입력해주세요.")
+    if db.query(BetaAccessCode).filter(BetaAccessCode.code == raw_code).first():
+        raise HTTPException(status_code=400, detail="이미 사용 중인 베타 코드입니다.")
+
+    label = (str(payload.get("label") or "")).strip() or raw_code
+    description = (str(payload.get("description") or "")).strip() or None
+
+    raw_max_uses = payload.get("max_uses")
+    max_uses = None
+    if raw_max_uses not in (None, ""):
+        try:
+            max_uses = int(raw_max_uses)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=400, detail="사용 가능 횟수는 숫자여야 합니다.") from error
+        if max_uses <= 0:
+            raise HTTPException(status_code=400, detail="사용 가능 횟수는 1 이상이어야 합니다.")
+
+    expires_at = _parse_optional_datetime(payload.get("expires_at"))
+    if expires_at and expires_at <= datetime.utcnow():
+        raise HTTPException(status_code=400, detail="만료 일시는 현재보다 이후여야 합니다.")
+
+    row = BetaAccessCode(
+        code=raw_code,
+        label=label[:120],
+        description=description,
+        created_by_user_id=current_user.id,
+        max_uses=max_uses,
+        expires_at=expires_at,
+        is_active=True,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    created = (
+        db.query(BetaAccessCode)
+        .options(joinedload(BetaAccessCode.created_by_user))
+        .filter(BetaAccessCode.id == row.id)
+        .first()
+    )
+    return {
+        "code": _serialize_beta_access_code(created or row),
+    }
+
+
+@router.delete("/beta-access-codes/{code_id}")
+def delete_beta_access_code(
+    code_id: int,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    row = db.query(BetaAccessCode).filter(BetaAccessCode.id == code_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="베타 코드를 찾을 수 없습니다.")
+
+    db.delete(row)
+    db.commit()
+
+    return {
+        "deleted_id": code_id,
+        "deleted_by_user_id": current_user.id,
+        "message": "베타 코드가 삭제되었습니다.",
     }
 
 

@@ -1,7 +1,7 @@
 """
 공지사항 스키마
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
 from datetime import datetime
 from enum import Enum
@@ -37,6 +37,8 @@ class NoticeUpdate(BaseModel):
 # 공지사항 응답
 class NoticeResponse(BaseModel):
     """공지사항 응답"""
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     author_id: int
     type: NoticeType
@@ -50,10 +52,6 @@ class NoticeResponse(BaseModel):
     # 작성자 정보
     author_email: Optional[str] = None
 
-    class Config:
-        from_attributes = True
-
-
 # 공지사항 목록 응답
 class NoticeListResponse(BaseModel):
     """공지사항 목록 응답"""
@@ -64,11 +62,11 @@ class NoticeListResponse(BaseModel):
 # 공지사항 미리보기 (목록용)
 class NoticePreview(BaseModel):
     """공지사항 미리보기"""
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     type: NoticeType
     title: str
     view_count: int
     created_at: datetime
     
-    class Config:
-        from_attributes = True

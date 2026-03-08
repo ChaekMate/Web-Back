@@ -4,8 +4,7 @@ SQLAlchemy + PostgreSQL
 """
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker
 from app.core.config import settings
 
 # SQLAlchemy 엔진 생성
@@ -72,8 +71,10 @@ def init_db():
         UserFollow,
         Wishlist,
         BetaSurvey,
+        BetaAccessCode,
         AdminMemo,
         AdminMemoComment,
+        AuditLog,
     )
 
     # 테이블 생성

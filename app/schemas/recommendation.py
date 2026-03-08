@@ -2,7 +2,7 @@
 AI 추천 관련 스키마
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Optional
 from datetime import datetime
 
@@ -15,14 +15,15 @@ class ChatMessage(BaseModel):
 
 class RecommendationRequest(BaseModel):
     """추천 요청"""
-    message: str = Field(..., min_length=1, max_length=1000, description="사용자 메시지")
-    
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "message": "업무 스트레스를 풀 수 있는 힐링 도서 추천해줘"
             }
         }
+    )
+
+    message: str = Field(..., min_length=1, max_length=1000, description="사용자 메시지")
 
 
 class RecommendedBookResponse(BaseModel):
@@ -41,6 +42,16 @@ class RecommendedBookResponse(BaseModel):
 
 class RecommendationResponse(BaseModel):
     """추천 응답"""
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "success": True,
+                "message": "업무 스트레스 해소에 도움이 되는 힐링 도서를 추천해드립니다.",
+                "books": []
+            }
+        }
+    )
+
     success: bool
     message: str = Field(..., description="AI 응답 메시지")
     books: List[RecommendedBookResponse]
@@ -48,12 +59,3 @@ class RecommendationResponse(BaseModel):
     ai_model: Optional[str] = Field(default=None, description="응답 생성 AI 모델")
     fallback_applied: bool = Field(default=False, description="AI 응답 실패로 폴백 추천이 적용되었는지 여부")
     fallback_reason: Optional[str] = Field(default=None, description="폴백이 적용된 경우 원인 코드")
-    
-    class Config:
-        json_schema_extra = {
-            "example": {
-                "success": True,
-                "message": "업무 스트레스 해소에 도움이 되는 힐링 도서를 추천해드립니다.",
-                "books": []
-            }
-        }

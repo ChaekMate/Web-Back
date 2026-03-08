@@ -16,5 +16,5 @@ class AdminMemoComment(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    memo = relationship("AdminMemo")
+    memo = relationship("AdminMemo", back_populates="comments")
     author = relationship("User")

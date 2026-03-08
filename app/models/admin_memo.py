@@ -16,4 +16,9 @@ class AdminMemo(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
     author = relationship("User")
-    comments = relationship("AdminMemoComment", cascade="all, delete-orphan", order_by="AdminMemoComment.created_at.asc()")
+    comments = relationship(
+        "AdminMemoComment",
+        back_populates="memo",
+        cascade="all, delete-orphan",
+        order_by="AdminMemoComment.created_at.asc()",
+    )

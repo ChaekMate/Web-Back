@@ -5,12 +5,14 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.models.notification import NotificationType
 
 
 class NotificationResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     type: NotificationType
     title: str
@@ -19,10 +21,6 @@ class NotificationResponse(BaseModel):
     is_read: bool
     read_at: Optional[datetime] = None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
-
 
 class NotificationListData(BaseModel):
     items: list[NotificationResponse]
@@ -43,4 +41,3 @@ class NotificationUnreadCountResponse(BaseModel):
 class NotificationReadResponse(BaseModel):
     success: bool
     data: dict
-

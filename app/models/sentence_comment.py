@@ -22,7 +22,7 @@ class SentenceComment(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    post = relationship("SentencePost")
+    post = relationship("SentencePost", back_populates="comments")
     user = relationship("User")
 
     def __repr__(self):

@@ -34,8 +34,8 @@ class SentencePost(Base):
 
     user = relationship("User")
     book = relationship("Book")
-    comments = relationship("SentenceComment", cascade="all, delete-orphan")
-    post_image = relationship("SentencePostImage", uselist=False, cascade="all, delete-orphan")
+    comments = relationship("SentenceComment", back_populates="post", cascade="all, delete-orphan")
+    post_image = relationship("SentencePostImage", back_populates="post", uselist=False, cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<SentencePost(id={self.id}, user_id={self.user_id}, book_id={self.book_id})>"

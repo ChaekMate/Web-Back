@@ -4,11 +4,24 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pydantic_settings import BaseSettings
 from typing import Optional
+from urllib.parse import urlparse
 
 # .env 로드
 env_path = Path(__file__).parent.parent.parent / ".env"
 load_dotenv(env_path)
 print(f"📝 [config] .env 로드: {env_path}")
+
+
+def _parse_bool(value: str | None, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_csv(value: str | None, default: list[str] | None = None) -> list[str]:
+    if value is None:
+        return list(default or [])
+    return [item.strip() for item in str(value).split(",") if item.strip()]
 
 
 class Settings:
@@ -17,7 +30,8 @@ class Settings:
     # ==================== 기본 설정 ====================
     PROJECT_NAME: str = "ChaekMate API"
     VERSION: str = "1.0.0"
-    DEBUG: bool = os.getenv("DEBUG", "False").lower() in ("true", "1", "yes")
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development").strip().lower()
+    DEBUG: bool = _parse_bool(os.getenv("DEBUG"), default=False)
     API_V1_PREFIX: str = "/api/v1"
 
     # ==================== 서버 설정 ====================
@@ -64,20 +78,83 @@ class Settings:
     GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
 
     # ==================== CORS 설정 ====================
-    CORS_ORIGINS: list = [
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:5173",
+    CORS_ORIGINS: list[str] = _parse_csv(
+        os.getenv("CORS_ORIGINS"),
+        default=[
+            "http://localhost:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:5173",
+            "https://localhost:3000",
+            "https://127.0.0.1:3000",
+        ],
+    )
+    CORS_ALLOW_METHODS: list[str] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    CORS_ALLOW_HEADERS: list[str] = [
+        "Authorization",
+        "Content-Type",
+        "X-CSRF-Token",
+        "X-Request-ID",
+        "X-Tenant-ID",
     ]
+    CORS_EXPOSE_HEADERS: list[str] = ["X-Request-ID", "X-RateLimit-Limit", "X-RateLimit-Remaining", "Retry-After"]
+    CORS_MAX_AGE: int = int(os.getenv("CORS_MAX_AGE", "600"))
 
     # ==================== 보안 설정 ====================
-    SECRET_KEY: str = os.getenv(
+    SECRET_KEY: str = os.getenv("SECRET_KEY_CURRENT") or os.getenv(
         "SECRET_KEY", "your-secret-key-change-this-in-production"
     )
+    SECRET_KEY_CURRENT: str = SECRET_KEY
+    SECRET_KEY_FALLBACKS: list[str] = _parse_csv(os.getenv("SECRET_KEY_FALLBACKS"))
+    JWT_ACTIVE_KID: str = os.getenv("JWT_ACTIVE_KID", "v1")
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7  # ✅ 추가됨
+    DEFAULT_TENANT_ID: str = os.getenv("DEFAULT_TENANT_ID", "public")
+    TENANT_HEADER_NAME: str = "X-Tenant-ID"
+    REQUEST_ID_HEADER_NAME: str = "X-Request-ID"
+    COOKIE_SECURE: bool = _parse_bool(os.getenv("COOKIE_SECURE"), default=ENVIRONMENT == "production")
+    COOKIE_HTTPONLY: bool = True
+    COOKIE_SAMESITE: str = os.getenv("COOKIE_SAMESITE", "lax").strip().lower()
+    COOKIE_DOMAIN: Optional[str] = os.getenv("COOKIE_DOMAIN") or None
+    ACCESS_COOKIE_NAME: str = os.getenv("ACCESS_COOKIE_NAME", "chaekmate_access_token")
+    REFRESH_COOKIE_NAME: str = os.getenv("REFRESH_COOKIE_NAME", "chaekmate_refresh_token")
+    CSRF_COOKIE_NAME: str = os.getenv("CSRF_COOKIE_NAME", "chaekmate_csrf")
+    OAUTH_STATE_COOKIE_PREFIX: str = "chaekmate_oauth_state"
+    CSRF_HEADER_NAME: str = "X-CSRF-Token"
+    CSRF_TOKEN_BYTES: int = int(os.getenv("CSRF_TOKEN_BYTES", "32"))
+    TRUSTED_HOSTS: list[str] = _parse_csv(
+        os.getenv("TRUSTED_HOSTS"),
+        default=["localhost", "127.0.0.1", "testserver"],
+    )
+    RATE_LIMIT_WINDOW_SECONDS: int = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+    RATE_LIMIT_REQUESTS: int = int(os.getenv("RATE_LIMIT_REQUESTS", "240"))
+    AUTH_RATE_LIMIT_REQUESTS: int = int(os.getenv("AUTH_RATE_LIMIT_REQUESTS", "30"))
+    AUTH_BRUTE_FORCE_MAX_ATTEMPTS: int = int(
+        os.getenv("AUTH_BRUTE_FORCE_MAX_ATTEMPTS", os.getenv("AUTH_RATE_LIMIT_REQUESTS", "30"))
+    )
+    AUTH_BRUTE_FORCE_WINDOW_SECONDS: int = int(
+        os.getenv("AUTH_BRUTE_FORCE_WINDOW_SECONDS", os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+    )
+    HSTS_MAX_AGE: int = int(os.getenv("HSTS_MAX_AGE", "63072000"))
+    ENABLE_HSTS: bool = _parse_bool(os.getenv("ENABLE_HSTS"), default=True)
+    ALLOW_HTTP_OUTBOUND: bool = _parse_bool(os.getenv("ALLOW_HTTP_OUTBOUND"), default=False)
+    ALLOWED_HTTP_FETCH_HOSTS: list[str] = _parse_csv(
+        os.getenv("ALLOWED_HTTP_FETCH_HOSTS"),
+        default=[
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "kauth.kakao.com",
+            "kapi.kakao.com",
+            "nid.naver.com",
+            "openapi.naver.com",
+        ],
+    )
+    OUTBOUND_ALLOWED_HOSTS: list[str] = _parse_csv(
+        os.getenv("OUTBOUND_ALLOWED_HOSTS"),
+        default=ALLOWED_HTTP_FETCH_HOSTS,
+    )
     PASSWORD_RESET_CODE_EXPIRE_MINUTES: int = int(
         os.getenv("PASSWORD_RESET_CODE_EXPIRE_MINUTES", "5")
     )
@@ -121,17 +198,68 @@ class Settings:
     # ==================== 파일 업로드 설정 ====================
     UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", "uploads")
     MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024  # 10MB
+    MAX_REQUEST_BODY_SIZE: int = int(os.getenv("MAX_REQUEST_BODY_SIZE", str(2 * 1024 * 1024)))
 
     # ==================== 페이징 설정 ====================
     DEFAULT_PAGE_SIZE: int = 20
     MAX_PAGE_SIZE: int = 100
 
+    @property
+    def is_production(self) -> bool:
+        return self.ENVIRONMENT == "production"
+
+    @property
+    def all_jwt_keys(self) -> list[str]:
+        keys = [self.SECRET_KEY, *self.SECRET_KEY_FALLBACKS]
+        return [key for key in keys if key]
+
+    @property
+    def frontend_origin(self) -> str:
+        parsed = urlparse(self.FRONTEND_URL)
+        return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else self.FRONTEND_URL
+
+    @property
+    def csp_policy(self) -> str:
+        connect_sources = sorted(
+            {
+                "'self'",
+                self.frontend_origin,
+                "http://127.0.0.1:8000",
+                "http://localhost:8000",
+                "https://accounts.google.com",
+                "https://oauth2.googleapis.com",
+                "https://www.googleapis.com",
+                "https://kauth.kakao.com",
+                "https://kapi.kakao.com",
+                "https://nid.naver.com",
+                "https://openapi.naver.com",
+            }
+        )
+        style_sources = ["'self'", "'unsafe-inline'", "https://cdnjs.cloudflare.com", "https://cdn.jsdelivr.net"]
+        font_sources = ["'self'", "https://cdnjs.cloudflare.com", "https://cdn.jsdelivr.net", "data:"]
+        image_sources = ["'self'", "data:", "blob:", "https:"]
+        script_sources = ["'self'", "'unsafe-inline'", "https://cdnjs.cloudflare.com", "https://cdn.jsdelivr.net"]
+        return "; ".join(
+            [
+                "default-src 'self'",
+                f"script-src {' '.join(script_sources)}",
+                f"style-src {' '.join(style_sources)}",
+                f"font-src {' '.join(font_sources)}",
+                f"img-src {' '.join(image_sources)}",
+                f"connect-src {' '.join(connect_sources)}",
+                "frame-ancestors 'none'",
+                "object-src 'none'",
+                "base-uri 'self'",
+                "form-action 'self'",
+            ]
+        )
+
 
 settings = Settings()
 
 # ==================== 설정 확인 로그 ====================
-db_url = settings.DATABASE_URL[:30] if settings.DATABASE_URL else "None"
-print(f"🔍 DATABASE_URL 로드됨: {db_url}...")
+db_url = "configured" if settings.DATABASE_URL else "missing"
+print(f"🔍 DATABASE_URL 상태: {db_url}")
 print(f"🔍 DEBUG 모드: {settings.DEBUG}")
 print(f"🔍 API PREFIX: {settings.API_V1_PREFIX}")
 
