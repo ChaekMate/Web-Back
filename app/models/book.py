@@ -49,6 +49,12 @@ class Book(Base):
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now(), index=True)
     age_group = Column(String, nullable=True)
+    source_name = Column(String(50), nullable=True, index=True)
+    metadata_synced_at = Column(TIMESTAMP, nullable=True, index=True)
+    ai_description_summary = Column(Text, nullable=True)
+    ai_generated_at = Column(TIMESTAMP, nullable=True, index=True)
+    ai_provider = Column(String(50), nullable=True)
+    ai_model = Column(String(120), nullable=True)
     
     # 제휴 링크
     coupang_link = Column(String, nullable=True)
