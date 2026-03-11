@@ -82,8 +82,6 @@ def init_db():
 
     _ensure_mypage_profile_columns()
     _ensure_user_nickname_column()
-    _ensure_book_commercial_columns()
-    _drop_unused_book_metadata()
     _ensure_notification_enum_values()
 
 
@@ -156,63 +154,6 @@ def _ensure_user_nickname_column() -> None:
             conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(100)"))
     except Exception as error:
         print(f"⚠️ users.nickname 컬럼 보강 실패: {error}")
-
-
-def _ensure_book_commercial_columns() -> None:
-    """
-    books 상업형 메타데이터/AI 보강 컬럼을 기존 DB에 보강.
-    """
-    if not settings.DATABASE_URL.startswith("postgresql"):
-        return
-
-    columns = {
-        "source_name": "VARCHAR(50)",
-        "metadata_synced_at": "TIMESTAMP",
-        "ai_description_summary": "TEXT",
-        "ai_generated_at": "TIMESTAMP",
-        "ai_provider": "VARCHAR(50)",
-        "ai_model": "VARCHAR(120)",
-    }
-
-    try:
-        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            for column_name, column_type in columns.items():
-                exists = conn.execute(
-                    text(
-                        f"""
-                        SELECT EXISTS (
-                            SELECT 1
-                            FROM information_schema.columns
-                            WHERE table_name = 'books'
-                              AND column_name = '{column_name}'
-                        )
-                        """
-                    )
-                ).scalar()
-                if exists:
-                    continue
-                conn.execute(text(f"ALTER TABLE books ADD COLUMN {column_name} {column_type}"))
-    except Exception as error:
-        print(f"⚠️ books 상업형 메타데이터 컬럼 보강 실패: {error}")
-
-
-def _drop_unused_book_metadata() -> None:
-    """
-    네이버 단일 소스 전환 후 더 이상 사용하지 않는 도서 메타데이터 구조를 제거.
-    """
-    if not settings.DATABASE_URL.startswith("postgresql"):
-        return
-
-    try:
-        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-            for column_name in ("author_intro", "toc_raw", "ai_author_intro", "ai_toc"):
-                conn.execute(text(f"ALTER TABLE books DROP COLUMN IF EXISTS {column_name}"))
-
-            conn.execute(text("DROP TABLE IF EXISTS book_source_records CASCADE"))
-            conn.execute(text("DROP TABLE IF EXISTS book_ranking_items CASCADE"))
-            conn.execute(text("DROP TABLE IF EXISTS book_ranking_snapshots CASCADE"))
-    except Exception as error:
-        print(f"⚠️ 미사용 도서 메타데이터 정리 실패: {error}")
 
 
 def _ensure_notification_enum_values() -> None:

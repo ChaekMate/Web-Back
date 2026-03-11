@@ -73,10 +73,6 @@ class Settings:
     # Naver Books API
     NAVER_CLIENT_ID: str = os.getenv("NAVER_CLIENT_ID", "")
     NAVER_CLIENT_SECRET: str = os.getenv("NAVER_CLIENT_SECRET", "")
-    COUPANG_PARTNER_ID: str = os.getenv("COUPANG_PARTNER_ID", "")
-    ALADIN_PARTNER_ID: str = os.getenv("ALADIN_PARTNER_ID", "")
-    YES24_PARTNER_ID: str = os.getenv("YES24_PARTNER_ID", "")
-    KYOBO_PARTNER_ID: str = os.getenv("KYOBO_PARTNER_ID", "")
 
     # Google Gemini API
     GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
@@ -198,15 +194,6 @@ class Settings:
         "AI_CURATOR_PATH",
         str(Path(__file__).parent.parent.parent.parent / "AI" / "curator"),
     )
-
-    # ==================== 도서 자동 동기화 설정 ====================
-    BOOK_SYNC_AUTO_ENABLED: bool = _parse_bool(os.getenv("BOOK_SYNC_AUTO_ENABLED"), default=True)
-    BOOK_SYNC_AUTO_HOUR: int = int(os.getenv("BOOK_SYNC_AUTO_HOUR", "4"))
-    BOOK_SYNC_AUTO_MINUTE: int = int(os.getenv("BOOK_SYNC_AUTO_MINUTE", "0"))
-    BOOK_SYNC_AUTO_TARGET_TOTAL: int = int(os.getenv("BOOK_SYNC_AUTO_TARGET_TOTAL", "8000"))
-    BOOK_SYNC_AUTO_PAGE_SIZE: int = int(os.getenv("BOOK_SYNC_AUTO_PAGE_SIZE", "20"))
-    BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY: int = int(os.getenv("BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY", "2"))
-    BOOK_SYNC_AUTO_AI_LIMIT: int = int(os.getenv("BOOK_SYNC_AUTO_AI_LIMIT", "100"))
 
     # ==================== 파일 업로드 설정 ====================
     UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", "uploads")

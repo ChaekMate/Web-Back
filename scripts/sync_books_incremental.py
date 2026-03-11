@@ -146,8 +146,6 @@ def build_book_payload(item: dict, default_theme: str) -> dict:
         "price": parse_price(item),
         "theme": theme,
         "published_date": parse_pub_date(item.get("pubdate", "")),
-        "source_name": "naver",
-        "metadata_synced_at": datetime.utcnow(),
     }
 
 
@@ -184,12 +182,11 @@ def upsert_book(db, payload: dict) -> str:
                 published_date=payload["published_date"],
             )
         )
-        db.flush()
         return "inserted"
 
     changed = False
     fields = [
-        "title", "author", "publisher", "cover_image", "description", "price", "theme", "published_date", "source_name", "metadata_synced_at",
+        "title", "author", "publisher", "cover_image", "description", "price", "theme", "published_date",
     ]
     for field in fields:
         next_value = payload.get(field)

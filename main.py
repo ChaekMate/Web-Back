@@ -3,16 +3,12 @@ ChaekMate Backend API
 FastAPI 애플리케이션 메인 엔트리포인트
 """
 
-import asyncio
-import sys
 from contextlib import asynccontextmanager
-from datetime import date, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -22,89 +18,12 @@ from app.core.config import settings
 from app.core.database import init_db
 from app.core.middleware import AuditLogMiddleware, BodySizeLimitMiddleware, CSRFMiddleware, RateLimitMiddleware, RequestContextMiddleware, SecurityHeadersMiddleware
 
-_book_sync_scheduler_task: asyncio.Task | None = None
-_book_sync_last_run_date: date | None = None
-_book_sync_running = False
-
-
-async def _run_daily_book_sync() -> None:
-    global _book_sync_running
-
-    if _book_sync_running:
-        return
-
-    _book_sync_running = True
-    backend_dir = Path(__file__).resolve().parent
-    command = [
-        sys.executable,
-        "scripts/run_book_sync_pipeline.py",
-        "--target-total",
-        str(settings.BOOK_SYNC_AUTO_TARGET_TOTAL),
-        "--page-size",
-        str(settings.BOOK_SYNC_AUTO_PAGE_SIZE),
-        "--max-pages-per-query",
-        str(settings.BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY),
-        "--ai-limit",
-        str(settings.BOOK_SYNC_AUTO_AI_LIMIT),
-    ]
-
-    try:
-        print(f"🕓 일일 도서 동기화 시작: {' '.join(command)}")
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(backend_dir),
-        )
-        return_code = await process.wait()
-        if return_code == 0:
-            print("✅ 일일 도서 동기화 완료")
-        else:
-            print(f"⚠️ 일일 도서 동기화 실패: exit_code={return_code}")
-    except Exception as exc:
-        print(f"⚠️ 일일 도서 동기화 실행 오류: {exc}")
-    finally:
-        _book_sync_running = False
-
-
-async def _book_sync_scheduler_loop() -> None:
-    global _book_sync_last_run_date
-
-    while True:
-        now = datetime.now()
-        should_run_today = (
-            settings.BOOK_SYNC_AUTO_ENABLED
-            and _book_sync_last_run_date != now.date()
-            and (now.hour, now.minute) >= (settings.BOOK_SYNC_AUTO_HOUR, settings.BOOK_SYNC_AUTO_MINUTE)
-        )
-        if should_run_today:
-            _book_sync_last_run_date = now.date()
-            await _run_daily_book_sync()
-
-        wait_seconds = 60 - datetime.now().second
-        await asyncio.sleep(max(wait_seconds, 1))
-
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _book_sync_scheduler_task
-
     init_db()
     print("✅ 데이터베이스 초기화 완료")
-    if settings.BOOK_SYNC_AUTO_ENABLED:
-        _book_sync_scheduler_task = asyncio.create_task(_book_sync_scheduler_loop())
-        print(
-            f"✅ 일일 도서 동기화 스케줄러 활성화: "
-            f"{settings.BOOK_SYNC_AUTO_HOUR:02d}:{settings.BOOK_SYNC_AUTO_MINUTE:02d}"
-        )
-    try:
-        yield
-    finally:
-        if _book_sync_scheduler_task:
-            _book_sync_scheduler_task.cancel()
-            try:
-                await _book_sync_scheduler_task
-            except asyncio.CancelledError:
-                pass
-            _book_sync_scheduler_task = None
+    yield
 
 
 app = FastAPI(
@@ -119,7 +38,6 @@ app = FastAPI(
 if settings.TRUSTED_HOSTS:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.TRUSTED_HOSTS)
 
-app.add_middleware(GZipMiddleware, minimum_size=1200, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,

@@ -3,8 +3,8 @@
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session, load_only
-from sqlalchemy import func, or_, desc, case
+from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, desc
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel
 from app.core.database import get_db
@@ -15,7 +15,6 @@ from app.models.curator_pick_snapshot import CuratorPickSnapshot
 from app.models.user import User
 from app.services.book_service import BookService
 from app.services.ai_feature_service import AIFeatureService
-from app.services.book_ai_enrichment_service import BookAIEnrichmentService
 from app.services.personalization_service import PersonalizationService
 from app.services.personalization_consent_service import PersonalizationConsentService
 from app.schemas.compare import BookCompareRequest
@@ -23,10 +22,6 @@ from datetime import datetime, timedelta, date
 import re
 import json
 import random
-import time
-from urllib.parse import parse_qs, unquote, urlparse
-from threading import Lock
-from collections import defaultdict
 from app.core.config import settings, curator_service
 from app.models.category import Category
 
@@ -74,32 +69,8 @@ ALLOWED_THEMES = ["work", "healing", "growth", "goals"]
 # 기본 이미지 URL
 DEFAULT_IMAGE = "https://via.placeholder.com/150x220/e0e0e0/999999?text=No+Image"
 UNKNOWN_AUTHOR = "저자 미상"
-CURATOR_PICK_CACHE_HOURS = 1
+CURATOR_PICK_CACHE_HOURS = 6
 CURATOR_PICK_MIN_CANDIDATE_SIZE = 48
-PUBLIC_LIST_CACHE_TTL_SECONDS = 120
-PUBLIC_SEARCH_CACHE_TTL_SECONDS = 60
-
-BOOK_SUMMARY_LOAD_ONLY = (
-    Book.id,
-    Book.title,
-    Book.author,
-    Book.publisher,
-    Book.isbn,
-    Book.cover_image,
-    Book.price,
-    Book.rating,
-    Book.theme,
-    Book.category,
-    Book.category_id,
-    Book.published_date,
-    Book.source_name,
-    Book.click_count,
-    Book.review_count,
-    Book.updated_at,
-)
-
-_PUBLIC_RESPONSE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-_PUBLIC_RESPONSE_CACHE_LOCK = Lock()
 
 # 카테고리 텍스트(books.category) 보정용 동의어 매핑
 CATEGORY_TEXT_ALIASES = {
@@ -132,44 +103,6 @@ ALL_BOOK_CATEGORY_KEYWORDS = {
     "essay": ["에세이", "수필", "essay", "healing", "감성"],
 }
 
-CATEGORY_TOKEN_BOUNDARY_REGEX = r"[\s,/>|^·ㆍ;&()\[\]{}:+]"
-
-
-def _build_public_cache_key(name: str, **params: Any) -> str:
-    return f"{name}:{json.dumps(params, ensure_ascii=False, sort_keys=True, default=str)}"
-
-
-def _get_public_cached_response(cache_key: str) -> Optional[dict[str, Any]]:
-    now = time.time()
-    with _PUBLIC_RESPONSE_CACHE_LOCK:
-        cached = _PUBLIC_RESPONSE_CACHE.get(cache_key)
-        if not cached:
-            return None
-        expires_at, payload = cached
-        if expires_at <= now:
-            _PUBLIC_RESPONSE_CACHE.pop(cache_key, None)
-            return None
-        return payload
-
-
-def _set_public_cached_response(cache_key: str, payload: dict[str, Any], ttl_seconds: int) -> dict[str, Any]:
-    with _PUBLIC_RESPONSE_CACHE_LOCK:
-        _PUBLIC_RESPONSE_CACHE[cache_key] = (time.time() + ttl_seconds, payload)
-    return payload
-
-
-def _invalidate_public_cache(*prefixes: str) -> None:
-    if not prefixes:
-        return
-    with _PUBLIC_RESPONSE_CACHE_LOCK:
-        target_keys = [
-            cache_key
-            for cache_key in _PUBLIC_RESPONSE_CACHE.keys()
-            if any(cache_key.startswith(prefix) for prefix in prefixes)
-        ]
-        for cache_key in target_keys:
-            _PUBLIC_RESPONSE_CACHE.pop(cache_key, None)
-
 
 def _build_curator_cache_key(limit: int) -> str:
     return f"curator_picks:limit:{limit}"
@@ -182,7 +115,7 @@ def _serialize_curator_book(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": (book.publisher or "").replace("^", ", "),
         "price": book.price,
-        "cover_image": _normalize_cover_image_url(book.cover_image),
+        "cover_image": book.cover_image,
         "theme": book.theme,
         "category": book.category,
         "description": book.description,
@@ -264,44 +197,8 @@ def _generate_curator_pick_payload(db: Session, limit: int) -> Dict[str, Any]:
     if len(curator_recommendations) != len(books_data):
         raise ValueError("curator recommendation size mismatch")
 
-    available_curators = [dict(curator) for curator in AIFeatureService.CURATORS]
-    used_curator_names: set[str] = set()
-    used_curator_specialties: set[str] = set()
-    normalized_curator_recommendations: List[dict] = []
-    for book_data, curator_rec in zip(books_data, curator_recommendations):
-        normalized = dict(curator_rec)
-        current_name = str(normalized.get("curator_name") or "").strip()
-        current_specialty = str(normalized.get("curator_specialty") or "").strip()
-        is_unique = (
-            current_name
-            and current_specialty
-            and current_name not in used_curator_names
-            and current_specialty not in used_curator_specialties
-        )
-
-        if not is_unique:
-            themed_candidates = [
-                curator for curator in available_curators
-                if curator["name"] not in used_curator_names
-                and curator["specialty"] not in used_curator_specialties
-                and book_data.get("theme") in curator.get("themes", [])
-            ]
-            fallback_candidates = [
-                curator for curator in available_curators
-                if curator["name"] not in used_curator_names
-                and curator["specialty"] not in used_curator_specialties
-            ]
-            selected_curator = (themed_candidates or fallback_candidates or available_curators)[0]
-            normalized["curator_name"] = selected_curator["name"]
-            normalized["curator_specialty"] = selected_curator["specialty"]
-            normalized["curator_avatar"] = selected_curator["avatar"]
-
-        used_curator_names.add(str(normalized.get("curator_name") or ""))
-        used_curator_specialties.add(str(normalized.get("curator_specialty") or ""))
-        normalized_curator_recommendations.append(normalized)
-
     response_data: List[dict] = []
-    for book_data, curator_rec in zip(books_data, normalized_curator_recommendations):
+    for book_data, curator_rec in zip(books_data, curator_recommendations):
         combined_data = {
             **book_data,
             "curator_name": curator_rec["curator_name"],
@@ -327,104 +224,29 @@ def serialize_book_summary(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": _normalize_cover_image_url(book.cover_image),
+        "cover_image": book.cover_image or DEFAULT_IMAGE,
         "price": book.price,
         "rating": book.rating,
         "theme": book.theme,
         "category": book.category,
-        "published_date": str(book.published_date) if book.published_date else None,
-        "source_name": book.source_name,
     }
-
-
-def _build_purchase_links(book: Book) -> dict:
-    return {
-        "coupang": book.coupang_link,
-        "aladin": book.aladin_link,
-        "yes24": book.yes24_link,
-        "kyobo": book.kyobo_link,
-    }
-
-
-def _parse_toc_lines(raw_toc: Optional[str]) -> list[str]:
-    if not raw_toc:
-        return []
-    lines = []
-    for item in raw_toc.splitlines():
-        cleaned = item.strip().lstrip("-").strip()
-        if cleaned:
-            lines.append(cleaned)
-    return lines
-
-
-def _description_looks_truncated(description: Optional[str]) -> bool:
-    text = str(description or "").strip()
-    if not text:
-        return True
-    if text.endswith(("...", "..", "…", "⋯")):
-        return True
-    if re.search(r"[,:;·ㆍ(\\[\\{\"'“‘-]$", text):
-        return True
-    if len(text) < 120:
-        return True
-    if len(text) < 420 and not re.search(r"[.!?。！？…]$|다\\.$|요\\.$|니다\\.$", text):
-        return True
-    return False
-
-
-def _normalize_cover_image_url(cover_image: Optional[str]) -> str:
-    raw = str(cover_image or "").strip()
-    if not raw:
-        return DEFAULT_IMAGE
-
-    if "search1.kakaocdn.net/thumb/" in raw and "fname=" in raw:
-        try:
-            parsed = urlparse(raw)
-            encoded_fname = parse_qs(parsed.query).get("fname", [""])[0]
-            decoded = unquote(encoded_fname).strip()
-            if decoded:
-                if decoded.startswith("http://"):
-                    decoded = "https://" + decoded[len("http://"):]
-                return decoded
-        except Exception:
-            pass
-
-    if raw.startswith("http://"):
-        raw = "https://" + raw[len("http://"):]
-
-    return raw
 
 
 def serialize_book(book: Book) -> dict:
     """Book 모델을 전체 형태로 변환 (상세 페이지용)"""
-    insight_payload = BookAIEnrichmentService.build_insight_payload(book)
-    description_summary = str(insight_payload.get("description_summary") or "").strip()
-    description_is_generated = False
-    if _description_looks_truncated(book.description):
-        description = description_summary or BookAIEnrichmentService._fallback_description(book)
-        description_is_generated = True
-    else:
-        description = book.description
-
     return {
         "id": book.id,
         "title": book.title,
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": _normalize_cover_image_url(book.cover_image),
-        "description": description,
-        "description_is_ai": description_is_generated,
-        "overview": insight_payload.get("overview"),
-        "recommendation_comment": insight_payload.get("recommendation_comment"),
-        "recommendation_comment_is_generated": True,
+        "cover_image": book.cover_image or DEFAULT_IMAGE,
+        "description": book.description,
         "price": book.price,
         "rating": book.rating,
         "theme": book.theme,
         "published_date": str(book.published_date) if book.published_date else None,
         "page_count": book.page_count,
-        "purchase_links": _build_purchase_links(book),
-        "source_name": book.source_name,
     }
 
 
@@ -578,62 +400,26 @@ def get_sentence_feed(
 
 def get_search_type_counts(db: Session, query_text: str) -> dict:
     """검색어 기준 타입별 결과 개수"""
-    counts = (
-        db.query(
-            func.count(case((build_search_filter(query_text, "all"), 1))).label("all_count"),
-            func.count(case((build_search_filter(query_text, "book"), 1))).label("book_count"),
-            func.count(case((build_search_filter(query_text, "author"), 1))).label("author_count"),
-            func.count(case((build_search_filter(query_text, "publisher"), 1))).label("publisher_count"),
-        )
-        .one()
-    )
     return {
-        "all": int(counts.all_count or 0),
-        "book": int(counts.book_count or 0),
-        "author": int(counts.author_count or 0),
-        "publisher": int(counts.publisher_count or 0),
+        "all": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "all")).scalar() or 0,
+        "book": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "book")).scalar() or 0,
+        "author": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "author")).scalar() or 0,
+        "publisher": db.query(func.count(Book.id)).filter(build_search_filter(query_text, "publisher")).scalar() or 0,
     }
 
 
-def _normalize_category_keyword(value: Optional[str]) -> str:
-    normalized = re.sub(r"\s+", " ", str(value or "").strip().lower())
-    return normalized.strip()
-
-
-def _extract_category_tokens(value: Optional[str]) -> list[str]:
-    normalized = _normalize_category_keyword(value)
-    if not normalized:
-        return []
-
-    cleaned = re.sub(r"\([^)]*\)", " ", normalized)
-    cleaned = re.sub(CATEGORY_TOKEN_BOUNDARY_REGEX, "|", cleaned)
-    parts = [part.strip() for part in cleaned.split("|") if part.strip()]
-
-    tokens = {normalized}
-    for part in parts:
-        tokens.add(part)
-        compact = part.replace(" ", "")
-        if compact:
-            tokens.add(compact)
-
-    compact_full = normalized.replace(" ", "")
-    if compact_full:
-        tokens.add(compact_full)
-
-    return [token for token in tokens if token]
-
-
 def expand_category_keywords(category_names: List[str]) -> List[str]:
-    """카테고리명 + 동의어 확장 (정확 매칭용)"""
+    """카테고리명 + 동의어 확장"""
     keywords = set()
     for name in category_names:
         if not name:
             continue
-        for token in _extract_category_tokens(name):
-            keywords.add(token)
+        normalized = name.strip().lower()
+        if not normalized:
+            continue
+        keywords.add(normalized)
         for alias in CATEGORY_TEXT_ALIASES.get(name.strip(), []):
-            for token in _extract_category_tokens(alias):
-                keywords.add(token)
+            keywords.add(alias.lower())
     return list(keywords)
 
 
@@ -649,11 +435,7 @@ def build_category_match_filter(category_ids: List[int], category_names: List[st
         conditions.append(Book.category_id.in_(category_ids))
 
     for keyword in expand_category_keywords(category_names):
-        conditions.append(
-            Book.category.op("~*")(
-                rf"(^|{CATEGORY_TOKEN_BOUNDARY_REGEX}){re.escape(keyword)}($|{CATEGORY_TOKEN_BOUNDARY_REGEX})"
-            )
-        )
+        conditions.append(Book.category.ilike(f"%{keyword}%"))
 
     if not conditions:
         return None
@@ -671,19 +453,7 @@ def get_all_books(
     db: Session = Depends(get_db),
 ):
     """전체 도서 목록 조회 (페이징/필터/정렬 지원)"""
-    cache_key = _build_public_cache_key(
-        "all_books",
-        q=q or "",
-        category=category,
-        sort=sort,
-        page=page,
-        limit=limit,
-    )
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
-
-    query = db.query(Book).options(load_only(*BOOK_SUMMARY_LOAD_ONLY))
+    query = db.query(Book)
 
     keyword = (q or "").strip()
     if keyword:
@@ -701,9 +471,6 @@ def get_all_books(
                 category_conditions.append(func.lower(func.coalesce(Book.title, "")).like(like_pattern))
             query = query.filter(or_(*category_conditions))
 
-    total = query.order_by(None).count()
-    total_pages = (total + limit - 1) // limit if total else 0
-
     if sort == "recent":
         query = query.order_by(Book.updated_at.desc(), Book.id.desc())
     elif sort == "rating":
@@ -713,10 +480,12 @@ def get_all_books(
     else:
         query = query.order_by(Book.price.desc().nullslast(), Book.id.desc())
 
+    total = query.count()
+    total_pages = (total + limit - 1) // limit if total else 0
     offset = (page - 1) * limit
     books = query.offset(offset).limit(limit).all()
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "data": [serialize_book_summary(book) for book in books],
         "pagination": {
@@ -730,7 +499,7 @@ def get_all_books(
             "category": normalized_category,
             "sort": sort,
         },
-    }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+    }
 
 
 @router.get("/popular")
@@ -745,18 +514,9 @@ def get_popular_books(
     db: Session = Depends(get_db),
 ):
     """인기 도서 조회 (기간별, 테마별 필터 지원)"""
-    cache_key = _build_public_cache_key(
-        "popular_books",
-        limit=limit,
-        period=period or "",
-        theme=theme or "",
-    )
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
 
     # 기본 쿼리
-    query = db.query(Book).options(load_only(*BOOK_SUMMARY_LOAD_ONLY))
+    query = db.query(Book)
 
     # 테마 필터
     if theme and theme != "all":
@@ -792,12 +552,7 @@ def get_popular_books(
         print(f"📅 기간 필터 없음 - 전체 도서 조회")
 
     # 인기도 기준 정렬 (평점 + 클릭수)
-    query = query.order_by(
-        Book.click_count.desc(),
-        Book.rating.desc(),
-        Book.review_count.desc(),
-        Book.id.desc(),
-    )
+    query = query.order_by(Book.rating.desc(), Book.click_count.desc())
 
     books = query.limit(limit).all()
 
@@ -819,11 +574,11 @@ def get_popular_books(
 
         books_with_ranking.append(book_data)
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "data": books_with_ranking,
         "filters": {"period": period, "theme": theme},
-    }, 15)
+    }
 
 
 @router.get("/theme/{theme}")
@@ -843,21 +598,8 @@ def get_theme_books(
             detail=f"Invalid theme. Allowed themes: {', '.join(ALLOWED_THEMES)}",
         )
 
-    cache_key = _build_public_cache_key(
-        "theme_books",
-        theme=theme,
-        sort=sort,
-        page=page,
-        limit=limit,
-    )
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
-
     # 기본 쿼리
-    query = db.query(Book).options(load_only(*BOOK_SUMMARY_LOAD_ONLY)).filter(Book.theme == theme)
-
-    total = query.order_by(None).count()
+    query = db.query(Book).filter(Book.theme == theme)
 
     # 정렬
     if sort == "popular":
@@ -873,11 +615,14 @@ def get_theme_books(
     elif sort == "price-high":
         query = query.order_by(Book.price.desc())
 
+    # 전체 개수
+    total = query.count()
+
     # 페이지네이션
     offset = (page - 1) * limit
     books = query.offset(offset).limit(limit).all()
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "data": [serialize_book_summary(book) for book in books],
         "pagination": {
@@ -887,7 +632,7 @@ def get_theme_books(
             "total_pages": (total + limit - 1) // limit if total > 0 else 0,
         },
         "filters": {"theme": theme, "sort": sort},
-    }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+    }
 
 
 @router.get("/curator-picks")
@@ -895,11 +640,10 @@ async def get_curator_picks(
     limit: int = Query(3, ge=1, le=10),
     refresh: bool = Query(default=False, description="true면 캐시를 무시하고 AI 추천을 재생성합니다."),
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: User = Depends(get_current_user),
 ):
     """큐레이터 추천 도서 (6시간 캐시 + AI 도서 선택 + AI 멘트)"""
     try:
-        del current_user
         cache_key = _build_curator_cache_key(limit)
         now = datetime.utcnow()
 
@@ -909,15 +653,15 @@ async def get_curator_picks(
             .first()
         )
 
-        snapshot_is_fresh = bool(snapshot and snapshot.expires_at and snapshot.expires_at > now)
-        if snapshot and not refresh and snapshot_is_fresh:
+        if snapshot and not refresh:
             try:
                 cached_data = json.loads(snapshot.payload_json or "[]")
                 if isinstance(cached_data, list):
+                    is_fresh = bool(snapshot.expires_at and snapshot.expires_at > now)
                     return {
                         "success": True,
                         "cached": True,
-                        "cache_fresh": True,
+                        "cache_fresh": is_fresh,
                         "refreshed_at": snapshot.generated_at.isoformat() if snapshot.generated_at else None,
                         "cache_expires_at": snapshot.expires_at.isoformat() if snapshot.expires_at else None,
                         "selection_ai_provider": snapshot.ai_provider,
@@ -1009,15 +753,9 @@ def get_new_books(
     - **limit**: 조회할 도서 개수 (기본값: 20, 최대: 100)
     - **offset**: 건너뛸 개수 (페이지네이션용, 기본값: 0)
     """
-    cache_key = _build_public_cache_key("new_books", limit=limit, offset=offset)
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
-
     # 출간일 기준 최신순 정렬
     books = (
         db.query(Book)
-        .options(load_only(*BOOK_SUMMARY_LOAD_ONLY))
         .order_by(Book.published_date.desc())
         .limit(limit)
         .offset(offset)
@@ -1027,11 +765,11 @@ def get_new_books(
     # 전체 개수
     total = db.query(Book).count()
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "total": total,
         "data": [serialize_book_summary(book) for book in books],
-    }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+    }
 
 
 @router.get("/new-books")
@@ -1052,20 +790,7 @@ def get_new_books_compat(
     신간 페이지 호환 엔드포인트
     프론트(new-books.ts)에서 사용 중인 쿼리 포맷을 지원한다.
     """
-    cache_key = _build_public_cache_key(
-        "new_books_compat",
-        sort=sort,
-        page=page,
-        limit=limit,
-        period=period or "",
-        category=category or "",
-        q=q or "",
-    )
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
-
-    query = db.query(Book).options(load_only(*BOOK_SUMMARY_LOAD_ONLY))
+    query = db.query(Book)
 
     if period:
         today = datetime.now().date()
@@ -1092,9 +817,6 @@ def get_new_books_compat(
         if keyword:
             query = query.filter(build_search_filter(keyword, "all"))
 
-    total = query.order_by(None).count()
-    total_pages = (total + limit - 1) // limit if total else 0
-
     if sort == "recent":
         query = query.order_by(Book.published_date.desc())
     elif sort == "popular":
@@ -1106,10 +828,12 @@ def get_new_books_compat(
     elif sort == "price-high":
         query = query.order_by(Book.price.desc())
 
+    total = query.count()
+    total_pages = (total + limit - 1) // limit if total else 0
     offset = (page - 1) * limit
     books = query.offset(offset).limit(limit).all()
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "data": [serialize_book_summary(book) for book in books],
         "pagination": {
@@ -1118,7 +842,7 @@ def get_new_books_compat(
             "limit": limit,
             "total_pages": total_pages,
         },
-    }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+    }
 
 @router.get("/categories")
 async def get_categories_with_counts(
@@ -1140,66 +864,71 @@ async def get_categories_with_counts(
     - 검색어가 없으면 전체 도서 개수 반환
     """
     try:
-        cache_key = _build_public_cache_key(
-            "category_counts",
-            q=q or "",
-            search_type=search_type,
-        )
-        cached = _get_public_cached_response(cache_key)
-        if cached is not None:
-            return cached
-
-        categories = (
+        # 대분류 카테고리 조회
+        parent_categories = (
             db.query(Category)
-            .order_by(Category.parent_id.asc().nullsfirst(), Category.display_order.asc(), Category.id.asc())
+            .filter(Category.parent_id == None)
+            .order_by(Category.display_order)
             .all()
         )
-        parent_categories = [category for category in categories if category.parent_id is None]
-        subcategories_by_parent: dict[int, list[Category]] = defaultdict(list)
-        category_keyword_map: dict[str, set[int]] = defaultdict(set)
-
-        for category in categories:
-            if category.parent_id is not None:
-                subcategories_by_parent[int(category.parent_id)].append(category)
-            for keyword in expand_category_keywords([category.name]):
-                category_keyword_map[keyword].add(category.id)
-
-        book_query = db.query(Book.id, Book.category_id, Book.category)
-        if q:
-            book_query = book_query.filter(build_search_filter(q, search_type))
-        book_rows = book_query.all()
-
-        matched_book_ids_by_category: dict[int, set[int]] = {
-            category.id: set() for category in categories
-        }
-
-        for book_id, category_fk, category_text in book_rows:
-            if category_fk in matched_book_ids_by_category:
-                matched_book_ids_by_category[int(category_fk)].add(int(book_id))
-
-            for token in _extract_category_tokens(category_text):
-                for category_id in category_keyword_map.get(token, set()):
-                    matched_book_ids_by_category[category_id].add(int(book_id))
 
         result = []
-        total_count = len(book_rows)
+        total_count = 0
 
         for parent in parent_categories:
-            parent_matches = set(matched_book_ids_by_category.get(parent.id, set()))
+            # 세부 카테고리 조회
+            subcategories = (
+                db.query(Category)
+                .filter(Category.parent_id == parent.id)
+                .order_by(Category.display_order)
+                .all()
+            )
+
             subcategories_payload = []
 
-            for sub in subcategories_by_parent.get(parent.id, []):
-                sub_matches = matched_book_ids_by_category.get(sub.id, set())
-                parent_matches.update(sub_matches)
+            # 부모 카테고리 직접 매핑 + 텍스트 매핑 집계
+            parent_filter = build_category_match_filter([parent.id], [parent.name])
+            parent_base = db.query(func.count(Book.id))
+            if parent_filter is not None:
+                parent_base = parent_base.filter(parent_filter)
+            if q:
+                parent_base = parent_base.filter(build_search_filter(q, search_type))
+            parent_count = parent_base.scalar() or 0
+
+            for sub in subcategories:
+                sub_filter = build_category_match_filter([sub.id], [sub.name])
+
+                # 검색어가 있으면 해당 카테고리의 검색 결과 개수 계산
+                count_query = db.query(func.count(Book.id))
+                if sub_filter is not None:
+                    count_query = count_query.filter(sub_filter)
+                if q:
+                    count_query = count_query.filter(build_search_filter(q, search_type))
+
+                count = count_query.scalar() or 0
+
+                parent_count += count
+
                 subcategories_payload.append(
-                    {"id": sub.id, "name": sub.name, "count": len(sub_matches)}
+                    {"id": sub.id, "name": sub.name, "count": count}
                 )
+
+            # 대분류 전체 개수 (자신 + 모든 세부 카테고리)
+            if q:
+                # 검색어가 있을 때는 세부 카테고리 검색 결과 합계
+                category_count = parent_count
+            else:
+                # 검색어가 없을 때는 해당 대분류의 모든 도서
+                # (대분류 자체에 속한 도서는 없다고 가정, 모두 세부 카테고리에 속함)
+                category_count = parent_count
+
+            total_count += category_count
 
             result.append(
                 {
                     "id": parent.id,
                     "name": parent.name,
-                    "count": len(parent_matches),
+                    "count": category_count,
                     "subcategories": subcategories_payload,
                 }
             )
@@ -1219,12 +948,12 @@ async def get_categories_with_counts(
                 "publisher": total_books,
             }
 
-        return _set_public_cached_response(cache_key, {
+        return {
             "success": True,
             "data": result,
             "total": total_count,
             "search_type_counts": search_type_counts,
-        }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+        }
 
     except Exception as e:
         print(f"❌ 카테고리 조회 실패: {e}")
@@ -1253,42 +982,13 @@ def search_books(
     - **category_id**: 카테고리 필터 (복수 선택 가능)
     """
     try:
-        normalized_category_ids = sorted(set(category_id or []))
-        cache_key = _build_public_cache_key(
-            "search_books",
-            q=q,
-            category_id=normalized_category_ids,
-            search_type=search_type,
-            limit=limit,
-            offset=offset,
-        )
-        cached = _get_public_cached_response(cache_key)
-        if cached is not None:
-            return cached
-
+        from sqlalchemy import case
+        
         query_lower = q.lower().strip()
         keywords = query_lower.split()
         
         # 기본 검색 쿼리
-        base_query = (
-            db.query(Book)
-            .options(
-                load_only(
-                    Book.id,
-                    Book.title,
-                    Book.author,
-                    Book.publisher,
-                    Book.isbn,
-                    Book.cover_image,
-                    Book.price,
-                    Book.rating,
-                    Book.theme,
-                    Book.category,
-                    Book.category_id,
-                )
-            )
-            .filter(build_search_filter(q, search_type))
-        )
+        base_query = db.query(Book).filter(build_search_filter(q, search_type))
 
         # 카테고리 필터 적용
         if category_id:
@@ -1393,7 +1093,7 @@ def search_books(
         )
 
         # 전체 개수
-        total = base_query.order_by(None).count()
+        total = base_query.count()
         
         # 관련도 순으로 정렬하여 검색
         books = base_query.order_by(
@@ -1410,14 +1110,14 @@ def search_books(
             if len(books) > 2:
                 print(f"🥉 3순위: {books[2].title} (저자: {books[2].author})")
 
-        return _set_public_cached_response(cache_key, {
+        return {
             "success": True,
             "total": total,
             "limit": limit,
             "offset": offset,
             "search_type": search_type,
             "data": [serialize_book_summary(book) for book in books],
-        }, PUBLIC_SEARCH_CACHE_TTL_SECONDS)
+        }
 
     except HTTPException:
         raise
@@ -1439,18 +1139,12 @@ def get_related_books(
     - **book_id**: 현재 보고 있는 도서 ID
     - **limit**: 조회할 도서 개수 (기본값: 4, 최대: 20)
     """
-    cache_key = _build_public_cache_key("related_books", book_id=book_id, limit=limit)
-    cached = _get_public_cached_response(cache_key)
-    if cached is not None:
-        return cached
-
     current_book = db.query(Book).filter(Book.id == book_id).first()
     if not current_book:
         raise HTTPException(status_code=404, detail="Book not found")
 
     related_books = (
         db.query(Book)
-        .options(load_only(*BOOK_SUMMARY_LOAD_ONLY))
         .filter(Book.theme == current_book.theme)
         .filter(Book.id != book_id)
         .order_by(func.random())
@@ -1458,11 +1152,11 @@ def get_related_books(
         .all()
     )
 
-    return _set_public_cached_response(cache_key, {
+    return {
         "success": True,
         "current_book_theme": current_book.theme,
         "data": [serialize_book_summary(book) for book in related_books],
-    }, PUBLIC_LIST_CACHE_TTL_SECONDS)
+    }
 
 
 @router.get("/random")
@@ -1538,27 +1232,6 @@ def get_book_detail(
     return {
         "success": True,
         "data": book_data,
-    }
-
-
-@router.post("/{book_id}/track-view")
-def track_book_detail_view(
-    book_id: int,
-    db: Session = Depends(get_db),
-):
-    """도서 상세 페이지 진입수 추적"""
-    book = db.query(Book).filter(Book.id == book_id).first()
-    if not book:
-        raise HTTPException(status_code=404, detail="Book not found")
-
-    book.click_count = int(book.click_count or 0) + 1
-    db.commit()
-    _invalidate_public_cache("popular_books:")
-
-    return {
-        "success": True,
-        "book_id": book.id,
-        "click_count": book.click_count,
     }
 
 

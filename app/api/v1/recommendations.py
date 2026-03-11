@@ -680,6 +680,7 @@ def get_home_personalized_books(
     """추천 페이지 상단 개인화 AI 추천 도서 조회."""
     can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
     profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
+    profile_summary = profile.profile_summary if profile else ""
     cache_key = _build_home_personalized_cache_key(current_user.id, limit, profile)
     if not refresh:
         # 빠른 첫 렌더를 위해 stale 캐시도 즉시 반환
@@ -725,6 +726,13 @@ def get_home_personalized_books(
             .all()
         )
 
+    # 최근 노출 도서와의 중복을 줄여 같은 책 반복 호출을 완화
+    recent_ids = set(_get_recent_home_personalized_ids(cache_key))
+    if recent_ids:
+        non_recent_candidates = [book for book in candidate_books if book.id not in recent_ids]
+        if len(non_recent_candidates) >= max(limit * 2, 8):
+            candidate_books = non_recent_candidates + [book for book in candidate_books if book.id in recent_ids]
+
     if not candidate_books:
         return RecommendationResponse(
             success=True,
@@ -738,26 +746,61 @@ def get_home_personalized_books(
 
     fit_score_map: dict[int, float] = {}
     fit_reason_map: dict[int, str] = {}
-    selected_books: list[Book]
-    ai_provider = "fallback"
-    ai_model = "rule-based"
-    fallback_applied = False
-    fallback_reason = None
     if profile:
         scored_candidates = []
         for book in candidate_books:
             scored = PersonalizationService.score_book_fit(profile, book)
             scored_candidates.append((book, float(scored.get("fit_score", 0.0)), str(scored.get("fit_reason", "")).strip()))
         scored_candidates.sort(key=lambda row: row[1], reverse=True)
-        fit_score_map = {book.id: score for book, score, _ in scored_candidates}
-        fit_reason_map = {book.id: reason for book, _, reason in scored_candidates if reason}
-        selected_books = [book for book, _, _ in scored_candidates[:limit]]
-        ai_provider = "personalization"
-        ai_model = "taste-fit-score"
-    else:
-        selected_books = candidate_books[:limit]
-        fallback_applied = True
-        fallback_reason = "missing_taste_profile"
+        narrowed = scored_candidates[: max(limit * 4, 16)]
+        candidate_books = [row[0] for row in narrowed]
+        fit_score_map = {book.id: score for book, score, _ in narrowed}
+        fit_reason_map = {book.id: reason for book, _, reason in narrowed if reason}
+
+    ai_message_seed = (
+        "추천 페이지 상단 개인화 영역에 노출할 도서를 고르는 요청입니다. "
+        "사용자 독서 성향에 맞는 책을 우선하고, 비슷한 책만 반복되지 않게 4권을 선별해줘."
+    )
+    ai_result = AIFeatureService.recommend_books(
+        message=ai_message_seed,
+        profile_summary=profile_summary or "독서 성향 데이터 없음",
+        candidate_books=candidate_books,
+        top_k=limit,
+    )
+    selected_books = list(ai_result.get("books") or [])
+
+    if len(selected_books) < limit:
+        used_ids = {book.id for book in selected_books}
+        for book in candidate_books:
+            if book.id in used_ids:
+                continue
+            selected_books.append(book)
+            used_ids.add(book.id)
+            if len(selected_books) >= limit:
+                break
+
+    selected_books = selected_books[:limit]
+
+    # AI 결과가 최근 추천과 지나치게 겹치면 비중복 도서로 보정(토큰 추가 사용 없음)
+    if recent_ids and selected_books:
+        overlap_ratio = sum(1 for book in selected_books if book.id in recent_ids) / max(len(selected_books), 1)
+        if overlap_ratio >= 0.75:
+            rotated: list[Book] = [book for book in selected_books if book.id not in recent_ids]
+            used_ids = {book.id for book in rotated}
+            for book in candidate_books:
+                if book.id in used_ids or book.id in recent_ids:
+                    continue
+                rotated.append(book)
+                used_ids.add(book.id)
+                if len(rotated) >= limit:
+                    break
+            if len(rotated) >= limit:
+                selected_books = rotated[:limit]
+
+    _set_recent_home_personalized_ids(cache_key, [book.id for book in selected_books])
+    reason_map = ai_result.get("reasons") or {}
+    fallback_applied = ai_result.get("provider") == "fallback"
+    fallback_reason = ai_result.get("fallback_reason") if fallback_applied else None
 
     response_message = ""
 
@@ -772,7 +815,8 @@ def get_home_personalized_books(
             rating=float(book.rating or 0.0),
             theme=book.theme or "growth",
             reason=str(
-                fit_reason_map.get(book.id)
+                reason_map.get(book.id)
+                or fit_reason_map.get(book.id)
                 or "사용자 성향과 도서 데이터 기반으로 추천했습니다."
             ),
             match_score=round(float(fit_score_map.get(book.id, 0.0)), 1) if profile else None,
@@ -784,8 +828,8 @@ def get_home_personalized_books(
         success=True,
         message=response_message,
         books=recommended_books,
-        ai_provider=ai_provider,
-        ai_model=ai_model,
+        ai_provider=ai_result.get("provider"),
+        ai_model=ai_result.get("model"),
         fallback_applied=fallback_applied,
         fallback_reason=fallback_reason,
     )
