@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,10 @@ def create_beta_survey(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    existing = db.query(BetaSurvey.id).filter(BetaSurvey.user_id == current_user.id).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="객관식 설문은 계정당 1회만 참여할 수 있습니다.")
+
     nickname = (payload.nickname or "").strip() or (current_user.name or "").strip() or "사용자"
 
     survey = BetaSurvey(

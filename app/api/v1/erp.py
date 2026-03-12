@@ -14,6 +14,7 @@ from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.admin_memo import AdminMemo
 from app.models.admin_memo_comment import AdminMemoComment
 from app.models.beta_access_code import BetaAccessCode
+from app.models.beta_survey import BetaSurvey
 from app.models.book import Book
 from app.models.inquiry import Inquiry, InquiryStatus
 from app.models.mypage_setting import MyPageSetting
@@ -1359,6 +1360,12 @@ def get_erp_user_detail(
         .limit(8)
         .all()
     )
+    beta_surveys = (
+        db.query(BetaSurvey)
+        .filter(BetaSurvey.user_id == user_id)
+        .order_by(BetaSurvey.created_at.desc(), BetaSurvey.id.desc())
+        .all()
+    )
 
     activities, activity_total = _build_recent_activities(
         db,
@@ -1394,6 +1401,18 @@ def get_erp_user_detail(
                 "updated_at": _iso(row.updated_at),
             }
             for row in recent_inquiries
+        ],
+        "beta_surveys": [
+            {
+                "id": row.id,
+                "nickname": row.nickname,
+                "usage_level": row.usage_level.value if hasattr(row.usage_level, "value") else str(row.usage_level),
+                "satisfaction": row.satisfaction,
+                "opinion": row.opinion,
+                "created_at": _iso(row.created_at),
+                "updated_at": _iso(row.updated_at),
+            }
+            for row in beta_surveys
         ],
     }
 
