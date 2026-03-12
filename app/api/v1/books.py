@@ -109,6 +109,8 @@ def _build_curator_cache_key(limit: int) -> str:
 
 
 def _serialize_curator_book(book: Book) -> dict:
+    theme_code = book.theme
+    category_code = book.category
     return {
         "id": book.id,
         "title": book.title,
@@ -116,8 +118,10 @@ def _serialize_curator_book(book: Book) -> dict:
         "publisher": (book.publisher or "").replace("^", ", "),
         "price": book.price,
         "cover_image": book.cover_image,
-        "theme": book.theme,
-        "category": book.category,
+        "theme": get_theme_label(theme_code),
+        "theme_code": theme_code,
+        "category": get_category_label(category_code),
+        "category_code": category_code,
         "description": book.description,
     }
 
@@ -218,6 +222,8 @@ def _generate_curator_pick_payload(db: Session, limit: int) -> Dict[str, Any]:
 
 def serialize_book_summary(book: Book) -> dict:
     """Book 모델을 요약 형태로 변환 (목록용)"""
+    theme_code = book.theme
+    category_code = book.category
     return {
         "id": book.id,
         "title": book.title,
@@ -227,13 +233,18 @@ def serialize_book_summary(book: Book) -> dict:
         "cover_image": book.cover_image or DEFAULT_IMAGE,
         "price": book.price,
         "rating": book.rating,
-        "theme": book.theme,
-        "category": book.category,
+        "theme": get_theme_label(theme_code),
+        "theme_code": theme_code,
+        "category": get_category_label(category_code),
+        "category_code": category_code,
     }
 
 
 def serialize_book(book: Book) -> dict:
     """Book 모델을 전체 형태로 변환 (상세 페이지용)"""
+    recommendation_comment = build_recommendation_comment(book)
+    theme_code = book.theme
+    category_code = book.category
     return {
         "id": book.id,
         "title": book.title,
@@ -244,9 +255,15 @@ def serialize_book(book: Book) -> dict:
         "description": book.description,
         "price": book.price,
         "rating": book.rating,
-        "theme": book.theme,
+        "theme": get_theme_label(theme_code),
+        "theme_code": theme_code,
+        "category": get_category_label(category_code),
+        "category_code": category_code,
         "published_date": str(book.published_date) if book.published_date else None,
         "page_count": book.page_count,
+        "recommendation_comment": recommendation_comment,
+        "recommendation_comment_is_generated": True,
+        "overview": build_book_overview(book),
     }
 
 
@@ -271,6 +288,275 @@ def build_search_filter(query_text: str, search_type: str = "all"):
         Book.publisher.ilike(f"%{query_lower}%"),
         Book.description.ilike(f"%{query_lower}%"),
     )
+
+
+BOOK_THEME_LABELS = {
+    "work": "일과 커리어",
+    "healing": "힐링",
+    "growth": "성장",
+    "goals": "목표 달성",
+    "chat": "대화",
+}
+
+BOOK_CATEGORY_LABELS = {
+    "novel": "소설",
+    "humanities": "인문",
+    "economics": "경제/경영",
+    "science": "과학",
+    "art": "예술",
+    "essay": "에세이",
+    "self-improvement": "자기계발",
+    "philosophy": "철학",
+    "technology": "기술",
+    "fiction": "소설",
+    "business": "경제/경영",
+    "management": "경제/경영",
+    "science-fiction": "과학",
+    "children": "어린이",
+    "comic": "만화",
+    "history": "역사",
+    "social": "사회",
+    "sociology": "사회학",
+    "psychology": "심리학",
+    "computer": "컴퓨터",
+    "it": "기술",
+    "economy": "경제/경영",
+}
+
+BOOK_DOMAIN_TEXT_LABELS = {
+    **BOOK_THEME_LABELS,
+    **BOOK_CATEGORY_LABELS,
+    "book": "도서",
+    "books": "도서",
+    "reader": "독자",
+    "readers": "독자",
+    "reading": "독서",
+    "theme": "주제",
+    "themes": "주제",
+    "category": "카테고리",
+    "categories": "카테고리",
+    "taste": "취향",
+    "profile": "성향",
+    "match": "적합도",
+    "high": "높음",
+    "medium": "중간",
+    "low": "낮음",
+}
+
+
+def normalize_text(text: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def localize_domain_text(text: Optional[str]) -> str:
+    localized = normalize_text(text)
+    if not localized:
+        return ""
+
+    replacements = sorted(BOOK_DOMAIN_TEXT_LABELS.items(), key=lambda item: len(item[0]), reverse=True)
+    for source, target in replacements:
+        pattern = rf"\b{re.escape(source)}\b"
+        localized = re.sub(pattern, target, localized, flags=re.IGNORECASE)
+    return localized
+
+
+def ensure_sentence_completion(text: str) -> str:
+    cleaned = localize_domain_text(text).strip(" ,;:")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"(?:\.\.\.|…)+$", "", cleaned).strip()
+    if cleaned.endswith(("다", "요", "죠", "니다", "습니다", "입니다", "해요", "돼요", "네요")):
+        return f"{cleaned}."
+    if cleaned[-1] not in ".!?":
+        return f"{cleaned}."
+    return cleaned
+
+
+def extract_complete_description_sentences(description: Optional[str], limit: int = 2) -> List[str]:
+    cleaned = localize_domain_text(description)
+    if not cleaned:
+        return []
+    cleaned = re.sub(r"(?:\.\.\.|…)+", ". ", cleaned)
+    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    sentences: List[str] = []
+    for part in parts:
+        sentence = ensure_sentence_completion(part)
+        if not sentence:
+            continue
+        if len(sentence) < 18:
+            continue
+        if "AI" in sentence or "메타데이터" in sentence:
+            continue
+        sentences.append(sentence)
+        if len(sentences) >= limit:
+            break
+    return sentences
+
+
+def get_theme_label(theme: Optional[str]) -> str:
+    key = normalize_text(theme).lower()
+    return BOOK_THEME_LABELS.get(key, localize_domain_text(theme) or "독서")
+
+
+def get_category_label(category: Optional[str]) -> str:
+    key = normalize_text(category).lower()
+    return BOOK_CATEGORY_LABELS.get(key, localize_domain_text(category) or "도서")
+
+
+def build_reader_sentence(book: Book, theme_label: str, category_label: str) -> str:
+    theme_key = normalize_text(book.theme).lower()
+    if theme_key == "work":
+        return "일과 커리어를 더 선명하게 정리하고 싶은 독자에게 특히 잘 맞습니다."
+    if theme_key == "healing":
+        return "마음을 조금 가라앉히고 차분한 호흡으로 읽을 책을 찾는 독자에게 어울립니다."
+    if theme_key == "growth":
+        return "생각의 폭을 넓히거나 익숙한 관점을 다시 점검해보고 싶은 독자에게 추천할 만합니다."
+    if theme_key == "goals":
+        return "실행력과 생활 리듬을 다듬고 싶은 독자에게 부담 없이 권할 수 있습니다."
+    return f"{theme_label} 흐름이나 {category_label} 계열 책에 관심 있는 독자라면 자연스럽게 읽어갈 수 있습니다."
+
+
+def build_focus_sentence(book: Book, theme_label: str, category_label: str) -> str:
+    title = normalize_text(book.title) or "이 책"
+    return f"{title}은 {theme_label} 흐름 안에서 {category_label} 독서의 매력을 또렷하게 전해주는 책입니다."
+
+
+def build_point_sentence(book: Book) -> str:
+    if book.published_date:
+        return "핵심 장면과 메시지를 천천히 따라가다 보면 지금의 고민과 연결되는 지점을 자연스럽게 발견할 수 있습니다."
+    return "처음부터 많은 배경지식을 요구하기보다, 한 가지 포인트씩 따라가며 읽는 재미를 만들어주는 편입니다."
+
+
+def build_mood_sentence(book: Book, theme_label: str, category_label: str) -> str:
+    theme_key = normalize_text(book.theme).lower()
+    if theme_key == "work":
+        return "실용적인 감각이 살아 있으면서도 지나치게 딱딱하지 않아, 현실적인 문제의식을 차분하게 정리해 나가기 좋습니다."
+    if theme_key == "healing":
+        return "전체적으로 감정의 결을 세심하게 따라가는 편이라, 서두르지 않고 천천히 몰입하고 싶은 날에 특히 잘 어울립니다."
+    if theme_key == "growth":
+        return "생각을 한 번 더 확장하게 만드는 밀도가 있으면서도, 부담스럽게 어렵기보다 차분히 곱씹게 만드는 분위기를 지녔습니다."
+    if theme_key == "goals":
+        return "막연한 의욕을 자극하기보다 실제 생활에 연결될 만한 감각으로 내용을 정리해 주는 흐름이 강점입니다."
+    return f"{category_label}의 재미를 유지하면서도 {theme_label} 흐름을 또렷하게 느낄 수 있어, 읽는 동안 책의 방향이 비교적 선명하게 잡히는 편입니다."
+
+
+def build_closing_sentence(book: Book, theme_label: str, category_label: str) -> str:
+    return f"{theme_label} 주제에 자연스럽게 스며들고 싶거나 {category_label} 계열 책을 너무 무겁지 않게 시작해보고 싶은 독자라면 만족도가 높을 가능성이 큽니다."
+
+
+def extract_analysis_keywords(description: Optional[str], limit: int = 2) -> List[str]:
+    cleaned = localize_domain_text(description)
+    if not cleaned:
+        return []
+
+    candidates = re.findall(r"[가-힣A-Za-z]{2,}", cleaned)
+    stopwords = {
+        "그리고", "하지만", "그러나", "이야기", "내용", "독자", "작가", "저자",
+        "책", "이", "그", "저", "정말", "매우", "가장", "대한", "통해", "위한",
+        "있는", "없는", "하게", "하며", "에서", "으로", "까지", "처럼", "대한",
+        "흐름", "주제", "분위기", "추천", "포인트",
+    }
+    keywords: List[str] = []
+    for token in candidates:
+        normalized = token.strip()
+        if len(normalized) < 2:
+            continue
+        if normalized in stopwords:
+            continue
+        if normalized.lower() in BOOK_DOMAIN_TEXT_LABELS:
+            continue
+        if normalized in keywords:
+            continue
+        keywords.append(normalized)
+        if len(keywords) >= limit:
+            break
+    return keywords
+
+
+def build_overview_topic(book: Book, theme_label: str, category_label: str) -> str:
+    keywords = extract_analysis_keywords(book.description, limit=2)
+    if keywords:
+        keyword_text = ", ".join(keywords)
+        return f"{book.title}은 {keyword_text} 같은 문제의식을 중심에 두고 {theme_label} 흐름을 풀어가는 책으로 읽힙니다."
+    return f"{book.title}은 {theme_label} 흐름 안에서 {category_label} 독서가 줄 수 있는 핵심 질문을 비교적 또렷하게 붙잡는 편입니다."
+
+
+def build_overview_mood(book: Book, theme_label: str, category_label: str) -> str:
+    rating = float(book.rating or 0.0)
+    if rating >= 4.5:
+        return f"완성도가 안정적으로 느껴지는 편이라 {category_label} 장르에 익숙하지 않은 독자도 비교적 편안하게 진입할 수 있습니다."
+    if rating >= 4.0:
+        return f"무겁게 밀어붙이기보다 흐름을 차분히 따라가게 만드는 결이 있어 {theme_label} 주제를 부담 없이 접하기 좋습니다."
+    return f"강한 자극보다는 차분한 호흡으로 읽히는 편이라, 책의 분위기를 천천히 따라가고 싶은 독자에게 잘 맞습니다."
+
+
+def build_overview_reader(book: Book, theme_label: str, category_label: str) -> str:
+    theme_key = normalize_text(book.theme).lower()
+    if theme_key == "work":
+        return "일과 커리어를 정리하거나 실무 감각을 넓히고 싶은 독자라면 특히 공감할 지점이 많습니다."
+    if theme_key == "healing":
+        return "감정을 정돈하고 싶거나 너무 무겁지 않은 위로의 결을 찾는 독자에게 어울립니다."
+    if theme_key == "growth":
+        return "생각의 폭을 넓히고 익숙한 관점을 다시 점검해보고 싶은 독자에게 잘 맞습니다."
+    if theme_key == "goals":
+        return "생활 리듬이나 실행력을 조금 더 또렷하게 만들고 싶은 독자에게 권하기 좋은 편입니다."
+    return f"{category_label} 계열 책을 처음 읽는 독자부터 {theme_label} 주제를 꾸준히 읽어온 독자까지 폭넓게 살펴볼 만합니다."
+
+
+def build_overview_point(book: Book, theme_label: str, category_label: str) -> str:
+    if book.page_count and book.page_count >= 350:
+        return "짧게 핵심만 소비하기보다 여러 장면과 맥락을 따라가며 천천히 읽을수록 이 책의 장점이 더 살아나는 편입니다."
+    if book.published_date:
+        return "최근의 감각으로 다시 읽히는 지점을 살펴보면, 지금의 고민과 연결되는 포인트를 생각보다 쉽게 찾을 수 있습니다."
+    return f"{theme_label} 주제를 너무 어렵지 않게 풀어내는 부분과 {category_label} 특유의 재미를 함께 보는 것이 핵심 포인트입니다."
+
+
+def build_recommendation_comment(book: Book) -> str:
+    theme_label = get_theme_label(book.theme)
+    category_label = get_category_label(book.category)
+    description_sentences = extract_complete_description_sentences(book.description, limit=3)
+
+    sentences: List[str] = [
+        build_focus_sentence(book, theme_label, category_label),
+        build_mood_sentence(book, theme_label, category_label),
+    ]
+    sentences.extend(description_sentences[:2])
+    sentences.append(build_reader_sentence(book, theme_label, category_label))
+    sentences.append(build_point_sentence(book))
+    sentences.append(build_closing_sentence(book, theme_label, category_label))
+
+    unique_sentences: List[str] = []
+    seen = set()
+    for sentence in sentences:
+        normalized = ensure_sentence_completion(sentence)
+        if not normalized:
+            continue
+        key = normalized.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_sentences.append(normalized)
+
+    if len(unique_sentences) < 4:
+        unique_sentences.append(
+            ensure_sentence_completion(
+                f"{theme_label} 흐름과 {category_label} 매력을 함께 살펴보고 싶은 독자라면 끝까지 읽어볼 이유가 충분한 책입니다."
+            )
+        )
+
+    return "\n".join(unique_sentences[:5]).strip()
+
+
+def build_book_overview(book: Book) -> Dict[str, str]:
+    theme_label = get_theme_label(book.theme)
+    category_label = get_category_label(book.category)
+
+    return {
+        "핵심 주제": ensure_sentence_completion(build_overview_topic(book, theme_label, category_label)),
+        "책 분위기": ensure_sentence_completion(build_overview_mood(book, theme_label, category_label)),
+        "추천 독자": ensure_sentence_completion(build_overview_reader(book, theme_label, category_label)),
+        "읽기 포인트": ensure_sentence_completion(build_overview_point(book, theme_label, category_label)),
+    }
 
 
 def extract_sentence_quote(description: Optional[str], title: Optional[str]) -> str:
@@ -352,7 +638,7 @@ def get_sentence_feed(
         likes = int((book.review_count or 0) + (book.click_count or 0) // 5)
         comments = int((book.review_count or 0) * 0.35 + (book.purchase_count or 0))
         bookmarks = int((book.click_count or 0) // 4 + (book.review_count or 0))
-        theme_label = (book.theme or "").strip() or "에세이"
+        theme_label = get_theme_label(book.theme)
 
         hashtag = f"#{theme_label}"
         tag_counter[hashtag] = tag_counter.get(hashtag, 0) + 1
@@ -577,7 +863,11 @@ def get_popular_books(
     return {
         "success": True,
         "data": books_with_ranking,
-        "filters": {"period": period, "theme": theme},
+        "filters": {
+            "period": period,
+            "theme": get_theme_label(theme) if theme and theme != "all" else theme,
+            "theme_code": theme,
+        },
     }
 
 
@@ -631,7 +921,7 @@ def get_theme_books(
             "limit": limit,
             "total_pages": (total + limit - 1) // limit if total > 0 else 0,
         },
-        "filters": {"theme": theme, "sort": sort},
+        "filters": {"theme": get_theme_label(theme), "theme_code": theme, "sort": sort},
     }
 
 
@@ -1154,7 +1444,8 @@ def get_related_books(
 
     return {
         "success": True,
-        "current_book_theme": current_book.theme,
+        "current_book_theme": get_theme_label(current_book.theme),
+        "current_book_theme_code": current_book.theme,
         "data": [serialize_book_summary(book) for book in related_books],
     }
 

@@ -55,6 +55,19 @@ HOME_PERSONALIZED_RECENT_TTL = timedelta(days=1)
 HOME_PERSONALIZED_RECENT_MAX_IDS = 24
 _home_personalized_recent_ids: dict[str, tuple[datetime, list[int]]] = {}
 
+THEME_LABELS = {
+    "work": "일과 커리어",
+    "healing": "힐링",
+    "growth": "성장",
+    "goals": "목표 달성",
+    "chat": "대화",
+}
+
+
+def get_theme_label(theme: str | None) -> str:
+    key = str(theme or "").strip().lower()
+    return THEME_LABELS.get(key, str(theme or "추천"))
+
 
 def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str:
     if profile is None:
@@ -164,10 +177,10 @@ def _build_followup_direct_reply(user_message: str, books: list[Book]) -> str | 
                 f"{target_index + 1}번째로 추천드린 '{book.title}'는 {summary} "
                 "이런 방향의 책이에요."
             )
-        return (
-            f"{target_index + 1}번째 책 '{book.title}'은 '{book.author}' 저자의 도서이고, "
-            f"테마는 '{book.theme}'에 가까워요."
-        )
+            return (
+                f"{target_index + 1}번째 책 '{book.title}'은 '{book.author}' 저자의 도서이고, "
+                f"테마는 '{get_theme_label(book.theme)}'에 가까워요."
+            )
 
     return None
 
@@ -176,7 +189,7 @@ def _build_followup_context_note(latest_books: list[Book]) -> str:
     if not latest_books:
         return ""
     lines = [
-        f"- {index + 1}번째 | 제목={book.title} | 저자={book.author} | 테마={book.theme} | 요약={RecommendationService.trim_text(book.description or '', 120)}"
+        f"- {index + 1}번째 | 제목={book.title} | 저자={book.author} | 테마={get_theme_label(book.theme)} | 요약={RecommendationService.trim_text(book.description or '', 120)}"
         for index, book in enumerate(latest_books[:5])
     ]
     joined = "\n".join(lines)
@@ -653,7 +666,7 @@ def chat_recommendation(
             description=book.description,
             price=book.price,
             rating=book.rating,
-            theme=book.theme,
+            theme=get_theme_label(book.theme),
             reason=reason_map.get(book.id, theme_reasons.get(book.theme, "추천 도서"))
         )
         for book in selected_books
@@ -813,7 +826,7 @@ def get_home_personalized_books(
             description=book.description,
             price=book.price,
             rating=float(book.rating or 0.0),
-            theme=book.theme or "growth",
+            theme=get_theme_label(book.theme or "growth"),
             reason=str(
                 reason_map.get(book.id)
                 or fit_reason_map.get(book.id)
@@ -890,7 +903,8 @@ def get_recommendation_history_detail(
             "id": history.id,
             "user_message": history.user_message,
             "ai_response": history.ai_response,
-            "theme": history.theme,
+            "theme": get_theme_label(history.theme),
+            "theme_code": history.theme,
             "created_at": history.created_at,
             "books": [
                 {
