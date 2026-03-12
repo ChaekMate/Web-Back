@@ -60,6 +60,15 @@ THEME_KEYWORDS = {
 
 HTML_TAG_RE = re.compile(r"<[^<]+?>")
 
+BOOK_FIELD_LIMITS = {
+    "title": 500,
+    "author": 200,
+    "publisher": 200,
+    "cover_image": 500,
+    "theme": 50,
+    "category": 100,
+}
+
 
 @dataclass
 class SyncStats:
@@ -72,6 +81,10 @@ class SyncStats:
 
 def clean_html_tags(text: str) -> str:
     return HTML_TAG_RE.sub("", text or "").strip()
+
+
+def clamp_text(value: str, limit: int) -> str:
+    return str(value or "").strip()[:limit]
 
 
 def parse_pub_date(raw: str) -> Optional[date]:
@@ -132,19 +145,20 @@ def search_naver_books(query: str, display: int, start: int, sort: str) -> list[
 
 
 def build_book_payload(item: dict, default_theme: str) -> dict:
-    title = clean_html_tags(item.get("title", "")) or "제목 없음"
-    author = clean_html_tags(item.get("author", "")) or "저자 미상"
+    title = clamp_text(clean_html_tags(item.get("title", "")) or "제목 없음", BOOK_FIELD_LIMITS["title"])
+    author = clamp_text(clean_html_tags(item.get("author", "")) or "저자 미상", BOOK_FIELD_LIMITS["author"])
     description = clean_html_tags(item.get("description", ""))[:1000]
-    theme = determine_theme(default_theme, title, description)
+    theme = clamp_text(determine_theme(default_theme, title, description), BOOK_FIELD_LIMITS["theme"])
     return {
         "title": title,
         "author": author,
-        "publisher": clean_html_tags(item.get("publisher", "")),
+        "publisher": clamp_text(clean_html_tags(item.get("publisher", "")), BOOK_FIELD_LIMITS["publisher"]),
         "isbn": normalize_isbn(item.get("isbn", "")),
-        "cover_image": item.get("image", "") or "",
+        "cover_image": clamp_text(item.get("image", "") or "", BOOK_FIELD_LIMITS["cover_image"]),
         "description": description,
         "price": parse_price(item),
         "theme": theme,
+        "category": clamp_text(theme, BOOK_FIELD_LIMITS["category"]),
         "published_date": parse_pub_date(item.get("pubdate", "")),
     }
 
@@ -176,7 +190,7 @@ def upsert_book(db, payload: dict) -> str:
                 rating=round(random.uniform(3.8, 4.9), 1),
                 review_count=random.randint(20, 300),
                 theme=payload["theme"],
-                category=payload["theme"],
+                category=payload["category"],
                 is_popular=False,
                 is_curator_pick=False,
                 published_date=payload["published_date"],
@@ -186,7 +200,7 @@ def upsert_book(db, payload: dict) -> str:
 
     changed = False
     fields = [
-        "title", "author", "publisher", "cover_image", "description", "price", "theme", "published_date",
+        "title", "author", "publisher", "cover_image", "description", "price", "theme", "category", "published_date",
     ]
     for field in fields:
         next_value = payload.get(field)

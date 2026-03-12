@@ -12,6 +12,15 @@ from app.core.database import Base
 
 _AUTHOR_SEPARATOR_PATTERN = re.compile(r"\s*\^\s*")
 _MULTI_COMMA_PATTERN = re.compile(r"(,\s*){2,}")
+_BOOK_STRING_LIMITS = {
+    "title": 500,
+    "author": 200,
+    "publisher": 200,
+    "cover_image": 500,
+    "theme": 50,
+    "category": 100,
+    "keywords": 500,
+}
 
 
 def normalize_author_separators(author: str) -> str:
@@ -23,6 +32,10 @@ def normalize_author_separators(author: str) -> str:
     normalized = re.sub(r"\s*,\s*", ", ", normalized)
     normalized = _MULTI_COMMA_PATTERN.sub(", ", normalized)
     return normalized.strip(" ,")
+
+
+def clamp_book_text(value: str, limit: int) -> str:
+    return (value or "").strip()[:limit]
 
 
 class Book(Base):
@@ -66,10 +79,17 @@ class Book(Base):
     # Relationships
     category_rel = relationship("Category", back_populates="books")
 
+    @validates("title", "publisher", "cover_image", "theme", "category", "keywords")
+    def _clamp_string_fields(self, key, value):
+        limit = _BOOK_STRING_LIMITS.get(key)
+        if limit is None:
+            return value
+        return clamp_book_text(value or "", limit) or None
+
     @validates("author")
     def _normalize_author(self, key, value):
         normalized = normalize_author_separators(value or "")
-        return normalized or (value or "")
+        return clamp_book_text(normalized or (value or ""), _BOOK_STRING_LIMITS["author"]) or "저자 미상"
     
     def __repr__(self):
         return f"<Book(id={self.id}, title='{self.title}', author='{self.author}')>"
