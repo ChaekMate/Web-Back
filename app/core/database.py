@@ -82,6 +82,7 @@ def init_db():
 
     _ensure_mypage_profile_columns()
     _ensure_user_nickname_column()
+    _ensure_beta_access_code_columns()
     _ensure_notification_enum_values()
 
 
@@ -154,6 +155,68 @@ def _ensure_user_nickname_column() -> None:
             conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(100)"))
     except Exception as error:
         print(f"⚠️ users.nickname 컬럼 보강 실패: {error}")
+
+
+def _ensure_beta_access_code_columns() -> None:
+    """
+    beta_access_codes 계정 귀속 컬럼을 기존 DB에 보강.
+    """
+    if not settings.DATABASE_URL.startswith("postgresql"):
+        return
+
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            assigned_user_exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'beta_access_codes'
+                          AND column_name = 'assigned_user_id'
+                    )
+                    """
+                )
+            ).scalar()
+            if not assigned_user_exists:
+                conn.execute(text("ALTER TABLE beta_access_codes ADD COLUMN assigned_user_id INTEGER"))
+                conn.execute(
+                    text(
+                        """
+                        DO $$
+                        BEGIN
+                            IF NOT EXISTS (
+                                SELECT 1
+                                FROM information_schema.table_constraints
+                                WHERE table_name = 'beta_access_codes'
+                                  AND constraint_name = 'beta_access_codes_assigned_user_id_fkey'
+                            ) THEN
+                                ALTER TABLE beta_access_codes
+                                ADD CONSTRAINT beta_access_codes_assigned_user_id_fkey
+                                FOREIGN KEY (assigned_user_id) REFERENCES users(id) ON DELETE SET NULL;
+                            END IF;
+                        END
+                        $$;
+                        """
+                    )
+                )
+
+            assigned_at_exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM information_schema.columns
+                        WHERE table_name = 'beta_access_codes'
+                          AND column_name = 'assigned_at'
+                    )
+                    """
+                )
+            ).scalar()
+            if not assigned_at_exists:
+                conn.execute(text("ALTER TABLE beta_access_codes ADD COLUMN assigned_at TIMESTAMP"))
+    except Exception as error:
+        print(f"⚠️ beta_access_codes 컬럼 보강 실패: {error}")
 
 
 def _ensure_notification_enum_values() -> None:

@@ -18,6 +18,8 @@ class BetaAccessCode(Base):
     label = Column(String(120), nullable=False)
     description = Column(Text, nullable=True)
     created_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    assigned_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    assigned_at = Column(DateTime, nullable=True)
     max_uses = Column(Integer, nullable=True)
     used_count = Column(Integer, nullable=False, default=0)
     is_active = Column(Boolean, nullable=False, default=True)
@@ -26,4 +28,5 @@ class BetaAccessCode(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
-    created_by_user = relationship("User")
+    created_by_user = relationship("User", foreign_keys=[created_by_user_id])
+    assigned_user = relationship("User", foreign_keys=[assigned_user_id])

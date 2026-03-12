@@ -40,6 +40,7 @@ OAUTH_TIMEOUT_SECONDS = 10.0
 GOOGLE_ALLOWED_HOSTS = {"accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com"}
 KAKAO_ALLOWED_HOSTS = {"kauth.kakao.com", "kapi.kakao.com"}
 NAVER_ALLOWED_HOSTS = {"nid.naver.com", "openapi.naver.com"}
+AUTH_CALLBACK_VERSION = "20260312"
 
 
 class SocialCompleteRequest(BaseModel):
@@ -82,19 +83,19 @@ def _decode_social_complete_token(token: str) -> dict:
     ) from last_error
 
 
+def _auth_callback_url(**params: str) -> str:
+    return f"{settings.FRONTEND_URL}/auth-callback.html?{urllib.parse.urlencode({'v': AUTH_CALLBACK_VERSION, **params})}"
+
+
 def _provider_error_redirect(error_code: str) -> RedirectResponse:
-    query = urllib.parse.urlencode({"error": error_code})
-    return RedirectResponse(url=f"{settings.FRONTEND_URL}/auth-callback.html?{query}", status_code=status.HTTP_302_FOUND)
+    return RedirectResponse(url=_auth_callback_url(error=error_code), status_code=status.HTTP_302_FOUND)
 
 
 def _successful_callback_response(*, user: User, is_new_user: bool) -> RedirectResponse:
     access_token = create_access_token({"sub": user.email})
     refresh_token = create_refresh_token({"sub": user.email})
     response = RedirectResponse(
-        url=(
-            f"{settings.FRONTEND_URL}/auth-callback.html?"
-            f"{urllib.parse.urlencode({'login': 'success', 'is_new_user': '1' if is_new_user else '0'})}"
-        ),
+        url=_auth_callback_url(login="success", is_new_user="1" if is_new_user else "0"),
         status_code=status.HTTP_302_FOUND,
     )
     set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
@@ -210,11 +211,11 @@ async def google_callback(
 ):
     response = _provider_error_redirect("google_auth_failed")
     if error or not code:
-        response.headers["location"] = f"{settings.FRONTEND_URL}/auth-callback.html?error=google_auth_failed"
+        response.headers["location"] = _auth_callback_url(error="google_auth_failed")
         return response
     if not consume_oauth_state(request, response, "google", state):
         record_security_event(action="google_oauth_state_invalid", request=request, status_code=403)
-        response.headers["location"] = f"{settings.FRONTEND_URL}/auth-callback.html?error=invalid_state"
+        response.headers["location"] = _auth_callback_url(error="invalid_state")
         return response
 
     try:
@@ -279,7 +280,7 @@ async def kakao_callback(
         return response
     if not consume_oauth_state(request, response, "kakao", state):
         record_security_event(action="kakao_oauth_state_invalid", request=request, status_code=403)
-        response.headers["location"] = f"{settings.FRONTEND_URL}/auth-callback.html?error=invalid_state"
+        response.headers["location"] = _auth_callback_url(error="invalid_state")
         return response
 
     try:
@@ -425,7 +426,7 @@ async def naver_callback(
         return response
     if not consume_oauth_state(request, response, "naver", state):
         record_security_event(action="naver_oauth_state_invalid", request=request, status_code=403)
-        response.headers["location"] = f"{settings.FRONTEND_URL}/auth-callback.html?error=invalid_state"
+        response.headers["location"] = _auth_callback_url(error="invalid_state")
         return response
 
     try:

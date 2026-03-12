@@ -91,6 +91,12 @@ def _serialize_beta_access_code(row: BetaAccessCode) -> dict[str, Any]:
 
     is_expired = bool(row.expires_at and row.expires_at < datetime.utcnow())
     creator = _serialize_user_identity(row.created_by_user)
+    assigned_user = _serialize_user_identity(row.assigned_user)
+    access_state_label = "계정 귀속 완료" if row.assigned_user_id else "미사용"
+    if not row.is_active:
+        access_state_label = "비활성"
+    elif is_expired:
+        access_state_label = "만료"
 
     return {
         "id": int(row.id),
@@ -102,6 +108,9 @@ def _serialize_beta_access_code(row: BetaAccessCode) -> dict[str, Any]:
         "remaining_uses": remaining_uses,
         "is_active": bool(row.is_active),
         "is_expired": is_expired,
+        "assigned_at": _iso(row.assigned_at),
+        "assigned_user_id": int(row.assigned_user_id) if row.assigned_user_id is not None else None,
+        "access_state_label": access_state_label,
         "expires_at": _iso(row.expires_at),
         "last_used_at": _iso(row.last_used_at),
         "created_at": _iso(row.created_at),
@@ -111,6 +120,12 @@ def _serialize_beta_access_code(row: BetaAccessCode) -> dict[str, Any]:
             "name": creator["name"],
             "nickname": creator["nickname"],
             "email": creator["email"],
+        },
+        "assigned_user": {
+            "id": assigned_user["id"],
+            "name": assigned_user["name"],
+            "nickname": assigned_user["nickname"],
+            "email": assigned_user["email"],
         },
     }
 
@@ -396,8 +411,15 @@ def _partnership_inquiry_filter():
     return Inquiry.title.like("[제휴문의]%")
 
 
+def _beta_feedback_inquiry_filter():
+    return Inquiry.title.like("[베타 의견]%")
+
+
 def _general_inquiry_filter():
-    return or_(Inquiry.title.is_(None), ~Inquiry.title.like("[제휴문의]%"))
+    return or_(
+        Inquiry.title.is_(None),
+        (~Inquiry.title.like("[제휴문의]%")) & (~Inquiry.title.like("[베타 의견]%")),
+    )
 
 
 def _build_count_map(
@@ -1440,6 +1462,8 @@ def get_erp_inquiries(
 
     if inquiry_type == "partnership":
         query = query.filter(_partnership_inquiry_filter())
+    elif inquiry_type == "beta_feedback":
+        query = query.filter(_beta_feedback_inquiry_filter())
     elif inquiry_type == "general":
         query = query.filter(_general_inquiry_filter())
 
@@ -1517,7 +1541,7 @@ def get_beta_access_codes(
 
     rows = (
         db.query(BetaAccessCode)
-        .options(joinedload(BetaAccessCode.created_by_user))
+        .options(joinedload(BetaAccessCode.created_by_user), joinedload(BetaAccessCode.assigned_user))
         .order_by(BetaAccessCode.created_at.desc(), BetaAccessCode.id.desc())
         .limit(60)
         .all()
@@ -1545,7 +1569,7 @@ def create_beta_access_code(
     description = (str(payload.get("description") or "")).strip() or None
 
     raw_max_uses = payload.get("max_uses")
-    max_uses = None
+    max_uses = 1
     if raw_max_uses not in (None, ""):
         try:
             max_uses = int(raw_max_uses)
@@ -1573,7 +1597,7 @@ def create_beta_access_code(
 
     created = (
         db.query(BetaAccessCode)
-        .options(joinedload(BetaAccessCode.created_by_user))
+        .options(joinedload(BetaAccessCode.created_by_user), joinedload(BetaAccessCode.assigned_user))
         .filter(BetaAccessCode.id == row.id)
         .first()
     )
