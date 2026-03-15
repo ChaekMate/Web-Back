@@ -95,17 +95,81 @@ CATEGORY_TEXT_ALIASES = {
 }
 
 ALL_BOOK_CATEGORY_KEYWORDS = {
-    "novel": ["소설", "문학", "fiction", "novel", "시", "희곡", "아동", "어린이"],
-    "humanities": ["인문", "철학", "역사", "사회", "humanities", "history", "philosophy"],
-    "economics": ["경제", "경영", "자기계발", "business", "economics", "management"],
-    "science": ["과학", "기술", "공학", "science", "technology", "it", "ai", "컴퓨터"],
-    "art": ["예술", "디자인", "음악", "미술", "art", "design", "culture"],
-    "essay": ["에세이", "수필", "essay", "healing", "감성"],
+    "novel": ["소설", "한국소설", "외국소설", "추리/미스터리", "SF/판타지", "로맨스"],
+    "humanities": ["인문", "철학", "심리학", "언어학", "교육학", "역사", "사회과학", "정치", "사회학", "법학", "종교"],
+    "economics": ["경제경영", "경제", "경영", "마케팅", "재테크", "자기계발", "성공/처세", "인간관계", "시간관리"],
+    "self-improvement": ["자기계발", "성공/처세", "인간관계", "시간관리"],
+    "science": ["과학", "기술공학", "물리학", "화학", "생물학", "천문학", "컴퓨터", "프로그래밍", "IT"],
+    "art": ["예술", "미술", "음악", "영화", "디자인"],
+    "essay": ["에세이"],
+    "children": ["어린이", "아동"],
+}
+
+BESTSELLER_CATEGORY_RULES = {
+    "novel": {
+        "codes": ["novel"],
+        "names": ["소설", "한국소설", "외국소설", "추리/미스터리", "SF/판타지", "로맨스", "시/희곡", "소설/시/희곡"],
+    },
+    "essay": {
+        "codes": ["essay"],
+        "names": ["에세이"],
+    },
+    "humanities": {
+        "codes": ["humanities"],
+        "names": ["인문", "철학", "심리학", "언어학", "교육학", "역사", "사회과학", "정치", "사회학", "법학", "종교", "인문/사회/역사"],
+    },
+    "economics": {
+        "codes": ["economics", "economy", "business", "management"],
+        "names": ["경제경영", "경제/경영", "경제", "경영", "마케팅", "재테크"],
+    },
+    "self-improvement": {
+        "codes": ["self-improvement", "selfhelp"],
+        "names": ["자기계발", "성공/처세", "인간관계", "시간관리"],
+    },
+    "science": {
+        "codes": ["science", "computer", "it", "technology"],
+        "names": ["과학", "기술공학", "물리학", "화학", "생물학", "천문학", "컴퓨터", "프로그래밍", "IT", "과학/기술"],
+    },
+    "art": {
+        "codes": ["art"],
+        "names": ["예술", "미술", "음악", "영화", "디자인"],
+    },
+    "children": {
+        "codes": ["children"],
+        "names": ["어린이", "아동"],
+    },
 }
 
 
 def _build_curator_cache_key(limit: int) -> str:
     return f"curator_picks:limit:{limit}"
+
+
+def _normalize_cover_image_url(url: str | None) -> str:
+    value = (url or "").strip()
+    if not value:
+        return DEFAULT_IMAGE
+
+    cover_overrides = {
+        "https://shopping-phinf.pstatic.net/main_4650611/46506112620.20240321071007.jpg": "https://image.yes24.com/goods/125557465/XL",
+    }
+
+    if value in cover_overrides:
+        return cover_overrides[value]
+
+    if value.startswith("http://"):
+        value = "https://" + value[len("http://"):]
+
+    if "?type=m1" in value:
+        value = value.replace("?type=m1", "")
+
+    if "/cover200/" in value:
+        value = value.replace("/cover200/", "/cover500/")
+
+    if value.endswith("-S.jpg"):
+        value = value[:-6] + "-L.jpg"
+
+    return value or DEFAULT_IMAGE
 
 
 def _serialize_curator_book(book: Book) -> dict:
@@ -117,7 +181,7 @@ def _serialize_curator_book(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": (book.publisher or "").replace("^", ", "),
         "price": book.price,
-        "cover_image": book.cover_image,
+        "cover_image": _normalize_cover_image_url(book.cover_image),
         "theme": get_theme_label(theme_code),
         "theme_code": theme_code,
         "category": get_category_label(category_code),
@@ -230,7 +294,7 @@ def serialize_book_summary(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": book.cover_image or DEFAULT_IMAGE,
+        "cover_image": _normalize_cover_image_url(book.cover_image),
         "price": book.price,
         "rating": book.rating,
         "theme": get_theme_label(theme_code),
@@ -251,7 +315,7 @@ def serialize_book(book: Book) -> dict:
         "author": book.author.replace("^", ", ") if book.author else UNKNOWN_AUTHOR,
         "publisher": book.publisher.replace("^", ", ") if book.publisher else "",
         "isbn": book.isbn,
-        "cover_image": book.cover_image or DEFAULT_IMAGE,
+        "cover_image": _normalize_cover_image_url(book.cover_image),
         "description": book.description,
         "price": book.price,
         "rating": book.rating,
@@ -300,14 +364,23 @@ BOOK_THEME_LABELS = {
 
 BOOK_CATEGORY_LABELS = {
     "novel": "소설",
+    "소설": "소설",
     "humanities": "인문",
+    "인문": "인문",
     "economics": "경제/경영",
+    "경제경영": "경제/경영",
     "science": "과학",
+    "과학": "과학",
     "art": "예술",
+    "예술": "예술",
     "essay": "에세이",
+    "에세이": "에세이",
     "self-improvement": "자기계발",
+    "자기계발": "자기계발",
     "philosophy": "철학",
+    "철학": "철학",
     "technology": "기술",
+    "기술공학": "기술/공학",
     "fiction": "소설",
     "business": "경제/경영",
     "management": "경제/경영",
@@ -315,12 +388,15 @@ BOOK_CATEGORY_LABELS = {
     "children": "어린이",
     "comic": "만화",
     "history": "역사",
+    "역사": "역사",
     "social": "사회",
+    "사회과학": "사회과학",
     "sociology": "사회학",
     "psychology": "심리학",
     "computer": "컴퓨터",
     "it": "기술",
     "economy": "경제/경영",
+    "종교": "종교",
 }
 
 BOOK_DOMAIN_TEXT_LABELS = {
@@ -729,11 +805,70 @@ def build_category_match_filter(category_ids: List[int], category_names: List[st
     return or_(*conditions)
 
 
+def build_named_category_filter(db: Session, normalized_category: str):
+    category_keywords = ALL_BOOK_CATEGORY_KEYWORDS.get(normalized_category, [])
+    if not category_keywords:
+        return None
+
+    category_conditions = []
+    matched_category_ids = [
+        category_id
+        for (category_id,) in db.query(Category.id)
+        .filter(Category.name.in_(category_keywords))
+        .all()
+    ]
+    if matched_category_ids:
+        category_conditions.append(Book.category_id.in_(matched_category_ids))
+
+    for token in category_keywords:
+        like_pattern = f"%{token.lower()}%"
+        category_conditions.append(func.lower(func.coalesce(Book.category, "")).like(like_pattern))
+
+    if not category_conditions:
+        return None
+
+    return or_(*category_conditions)
+
+
+def build_bestseller_category_filter(db: Session, normalized_category: str):
+    rule = BESTSELLER_CATEGORY_RULES.get(normalized_category)
+    if not rule:
+        return None
+
+    category_conditions = []
+    category_names = [name for name in rule.get("names", []) if name]
+    category_codes = [code.strip().lower() for code in rule.get("codes", []) if code]
+
+    matched_category_ids = [
+        category_id
+        for (category_id,) in db.query(Category.id)
+        .filter(Category.name.in_(category_names))
+        .all()
+    ]
+    if matched_category_ids:
+        category_conditions.append(Book.category_id.in_(matched_category_ids))
+
+    exact_values = sorted(
+        {
+            normalized_category,
+            *category_codes,
+            *[name.strip().lower() for name in category_names],
+        }
+    )
+    if exact_values:
+        category_conditions.append(func.lower(func.coalesce(Book.category, "")).in_(exact_values))
+
+    if not category_conditions:
+        return None
+
+    return or_(*category_conditions)
+
+
 @router.get("/all")
 def get_all_books(
     q: Optional[str] = Query(None, description="검색 키워드"),
     category: str = Query("all", description="카테고리 키 (all|novel|humanities|economics|science|art|essay)"),
-    sort: str = Query("recent", pattern="^(recent|rating|price-low|price-high)$"),
+    sort: str = Query("recent", pattern="^(recent|popular|review|rating|price-low|price-high)$"),
     page: int = Query(1, ge=1, description="페이지 번호"),
     limit: int = Query(20, ge=1, le=100, description="페이지당 도서 개수"),
     db: Session = Depends(get_db),
@@ -747,18 +882,16 @@ def get_all_books(
 
     normalized_category = (category or "all").strip().lower()
     if normalized_category != "all":
-        category_keywords = ALL_BOOK_CATEGORY_KEYWORDS.get(normalized_category, [])
-        if category_keywords:
-            category_conditions = []
-            for token in category_keywords:
-                like_pattern = f"%{token.lower()}%"
-                category_conditions.append(func.lower(func.coalesce(Book.category, "")).like(like_pattern))
-                category_conditions.append(func.lower(func.coalesce(Book.theme, "")).like(like_pattern))
-                category_conditions.append(func.lower(func.coalesce(Book.title, "")).like(like_pattern))
-            query = query.filter(or_(*category_conditions))
+        category_filter = build_named_category_filter(db, normalized_category)
+        if category_filter is not None:
+            query = query.filter(category_filter)
 
     if sort == "recent":
         query = query.order_by(Book.updated_at.desc(), Book.id.desc())
+    elif sort == "popular":
+        query = query.order_by(Book.click_count.desc(), Book.rating.desc(), Book.id.desc())
+    elif sort == "review":
+        query = query.order_by(Book.review_count.desc().nullslast(), Book.rating.desc(), Book.id.desc())
     elif sort == "rating":
         query = query.order_by(Book.rating.desc(), Book.id.desc())
     elif sort == "price-low":
@@ -796,13 +929,36 @@ def get_popular_books(
         pattern="^(weekly|monthly|yearly)$",
         description="기간 필터 (weekly, monthly, yearly) - 미지정시 전체",
     ),
+    category: Optional[str] = Query(None, description="카테고리 필터"),
     theme: Optional[str] = Query(None, description="테마 필터"),
     db: Session = Depends(get_db),
 ):
-    """인기 도서 조회 (기간별, 테마별 필터 지원)"""
+    """인기 도서 조회 (기간별, 카테고리/테마 필터 지원)"""
 
     # 기본 쿼리
     query = db.query(Book)
+
+    # 카테고리 필터
+    if category and category != "all":
+        normalized_category = category.strip().lower()
+        category_filter = build_bestseller_category_filter(db, normalized_category)
+        if category_filter is not None:
+            query = query.filter(category_filter)
+        else:
+            query = query.filter(
+                or_(
+                    func.lower(func.coalesce(Book.category, "")) == normalized_category,
+                    Book.category_id.in_(
+                        [
+                            category_id
+                            for (category_id,) in db.query(Category.id)
+                            .filter(func.lower(Category.name) == normalized_category)
+                            .all()
+                        ]
+                    ),
+                )
+            )
+        print(f"📚 카테고리 필터 적용: {category}")
 
     # 테마 필터
     if theme and theme != "all":
@@ -837,8 +993,8 @@ def get_popular_books(
     else:
         print(f"📅 기간 필터 없음 - 전체 도서 조회")
 
-    # 인기도 기준 정렬 (평점 + 클릭수)
-    query = query.order_by(Book.rating.desc(), Book.click_count.desc())
+    # 인기도 기준 정렬 (클릭수 우선, 평점 보조)
+    query = query.order_by(Book.click_count.desc(), Book.rating.desc())
 
     books = query.limit(limit).all()
 
@@ -865,6 +1021,8 @@ def get_popular_books(
         "data": books_with_ranking,
         "filters": {
             "period": period,
+            "category": get_category_label(category) if category and category != "all" else category,
+            "category_code": category,
             "theme": get_theme_label(theme) if theme and theme != "all" else theme,
             "theme_code": theme,
         },
@@ -1095,12 +1253,17 @@ def get_new_books_compat(
             query = query.filter(Book.published_date >= start_date)
 
     if category and category != "all":
-        query = query.filter(
-            or_(
-                Book.theme == category,
-                Book.category.ilike(f"%{category}%"),
+        normalized_category = category.strip().lower()
+        category_filter = build_named_category_filter(db, normalized_category)
+        if category_filter is not None:
+            query = query.filter(category_filter)
+        else:
+            query = query.filter(
+                or_(
+                    Book.theme == category,
+                    Book.category.ilike(f"%{category}%"),
+                )
             )
-        )
 
     if q:
         keyword = q.strip()

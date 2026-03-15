@@ -3,8 +3,11 @@ ChaekMate Backend API
 FastAPI 애플리케이션 메인 엔트리포인트
 """
 
+import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
+import sys
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -19,11 +22,80 @@ from app.core.database import init_db
 from app.core.middleware import AuditLogMiddleware, BodySizeLimitMiddleware, CSRFMiddleware, RateLimitMiddleware, RequestContextMiddleware, SecurityHeadersMiddleware
 
 
+def _build_book_sync_command() -> list[str]:
+    project_root = Path(__file__).resolve().parent
+    script_path = project_root / "scripts" / "run_book_sync_pipeline.py"
+    command = [
+        sys.executable,
+        str(script_path),
+        "--mode",
+        settings.BOOK_SYNC_AUTO_MODE,
+        "--display",
+        str(settings.BOOK_SYNC_AUTO_DISPLAY),
+        "--max-pages-per-query",
+        str(settings.BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY),
+        "--sleep-seconds",
+        str(settings.BOOK_SYNC_AUTO_SLEEP_SECONDS),
+        "--commit-batch",
+        str(settings.BOOK_SYNC_AUTO_COMMIT_BATCH),
+    ]
+    if settings.BOOK_SYNC_AUTO_TARGET_TOTAL is not None:
+        command.extend(["--target-total", str(settings.BOOK_SYNC_AUTO_TARGET_TOTAL)])
+    return command
+
+
+async def _run_book_sync_once() -> None:
+    command = _build_book_sync_command()
+    print(f"📚 일일 도서 동기화 시작: {' '.join(command)}")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(Path(__file__).resolve().parent),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        return_code = await process.wait()
+        if return_code == 0:
+            print("✅ 일일 도서 동기화 완료")
+        else:
+            print(f"⚠️ 일일 도서 동기화 종료 코드: {return_code}")
+    except Exception as error:
+        print(f"⚠️ 일일 도서 동기화 실행 실패: {error}")
+
+
+def _seconds_until_next_book_sync(hour: int, minute: int) -> float:
+    now = datetime.now()
+    next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if next_run <= now:
+        next_run += timedelta(days=1)
+    return max((next_run - now).total_seconds(), 1.0)
+
+
+async def _book_sync_scheduler_loop() -> None:
+    hour = max(0, min(23, settings.BOOK_SYNC_AUTO_HOUR))
+    minute = max(0, min(59, settings.BOOK_SYNC_AUTO_MINUTE))
+    print(f"✅ 일일 도서 동기화 스케줄러 활성화: {hour:02d}:{minute:02d}")
+    while True:
+        await asyncio.sleep(_seconds_until_next_book_sync(hour, minute))
+        await _run_book_sync_once()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     print("✅ 데이터베이스 초기화 완료")
-    yield
+    scheduler_task: asyncio.Task | None = None
+    if settings.BOOK_SYNC_AUTO_ENABLED:
+        scheduler_task = asyncio.create_task(_book_sync_scheduler_loop())
+    try:
+        yield
+    finally:
+        if scheduler_task:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
