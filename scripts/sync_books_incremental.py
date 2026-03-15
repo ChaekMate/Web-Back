@@ -26,6 +26,7 @@ sys.path.insert(0, str(project_root))
 from app.core.config import settings  # noqa: E402
 from app.core.database import SessionLocal  # noqa: E402
 from app.models.book import Book  # noqa: E402
+from app.services.book_categorizer import BookCategorizer  # noqa: E402
 
 NAVER_API_URL = "https://openapi.naver.com/v1/search/book.json"
 
@@ -49,13 +50,6 @@ BOOK_SYNC_QUERIES: dict[str, list[str]] = {
         "습관", "목표", "동기부여", "루틴", "실행",
         "성장", "자기관리", "집중", "시간관리", "계획",
     ],
-}
-
-THEME_KEYWORDS = {
-    "work": ["경제", "경영", "비즈니스", "마케팅", "업무", "IT", "개발"],
-    "healing": ["소설", "에세이", "문학", "힐링", "위로", "감성"],
-    "growth": ["인문", "철학", "역사", "과학", "심리", "사회", "교양"],
-    "goals": ["습관", "목표", "동기", "루틴", "실행", "성공"],
 }
 
 HTML_TAG_RE = re.compile(r"<[^<]+?>")
@@ -114,17 +108,6 @@ def normalize_isbn(raw: str) -> str:
     return tokens_sorted[0][:20]
 
 
-def determine_theme(default_theme: str, title: str, description: str) -> str:
-    text = f"{title} {description}".lower()
-    scores = {theme: 0 for theme in THEME_KEYWORDS}
-    for theme, keywords in THEME_KEYWORDS.items():
-        for keyword in keywords:
-            if keyword.lower() in text:
-                scores[theme] += 1
-    best_theme = max(scores, key=scores.get)
-    return best_theme if scores[best_theme] > 0 else default_theme
-
-
 def search_naver_books(query: str, display: int, start: int, sort: str) -> list[dict]:
     headers = {
         "X-Naver-Client-Id": settings.NAVER_CLIENT_ID,
@@ -144,21 +127,28 @@ def search_naver_books(query: str, display: int, start: int, sort: str) -> list[
     return payload.get("items", []) or []
 
 
-def build_book_payload(item: dict, default_theme: str) -> dict:
+def build_book_payload(item: dict) -> dict:
     title = clamp_text(clean_html_tags(item.get("title", "")) or "제목 없음", BOOK_FIELD_LIMITS["title"])
     author = clamp_text(clean_html_tags(item.get("author", "")) or "저자 미상", BOOK_FIELD_LIMITS["author"])
     description = clean_html_tags(item.get("description", ""))[:1000]
-    theme = clamp_text(determine_theme(default_theme, title, description), BOOK_FIELD_LIMITS["theme"])
+    publisher = clamp_text(clean_html_tags(item.get("publisher", "")), BOOK_FIELD_LIMITS["publisher"])
+    categorization = BookCategorizer.categorize_both(
+        title=title,
+        description=description,
+        publisher=publisher,
+    )
+    theme = clamp_text(categorization["theme"], BOOK_FIELD_LIMITS["theme"])
+    category = clamp_text(categorization["category"], BOOK_FIELD_LIMITS["category"])
     return {
         "title": title,
         "author": author,
-        "publisher": clamp_text(clean_html_tags(item.get("publisher", "")), BOOK_FIELD_LIMITS["publisher"]),
+        "publisher": publisher,
         "isbn": normalize_isbn(item.get("isbn", "")),
         "cover_image": clamp_text(item.get("image", "") or "", BOOK_FIELD_LIMITS["cover_image"]),
         "description": description,
         "price": parse_price(item),
         "theme": theme,
-        "category": clamp_text(theme, BOOK_FIELD_LIMITS["category"]),
+        "category": category,
         "published_date": parse_pub_date(item.get("pubdate", "")),
     }
 
@@ -266,7 +256,7 @@ def run_sync(
 
                 print(f"  • start={start}, fetched={len(items)}")
                 for item in items:
-                    payload = build_book_payload(item, default_theme=theme)
+                    payload = build_book_payload(item)
                     action = upsert_book(db, payload)
                     stats.fetched_items += 1
                     if action == "inserted":
