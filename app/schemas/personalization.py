@@ -132,6 +132,7 @@ class PersonalizedBookFit(BaseModel):
     blended_fit_score: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     ai_pros: List[str] = Field(default_factory=list)
     ai_cons: List[str] = Field(default_factory=list)
+    ai_comment: Optional[str] = None
 
 
 class PersonalizedCompareResponse(BaseModel):

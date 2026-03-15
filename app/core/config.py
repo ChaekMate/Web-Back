@@ -204,6 +204,21 @@ class Settings:
     DEFAULT_PAGE_SIZE: int = 20
     MAX_PAGE_SIZE: int = 100
 
+    # ==================== 도서 동기화 스케줄 설정 ====================
+    BOOK_SYNC_AUTO_ENABLED: bool = _parse_bool(os.getenv("BOOK_SYNC_AUTO_ENABLED"), default=True)
+    BOOK_SYNC_AUTO_HOUR: int = int(os.getenv("BOOK_SYNC_AUTO_HOUR", "4"))
+    BOOK_SYNC_AUTO_MINUTE: int = int(os.getenv("BOOK_SYNC_AUTO_MINUTE", "0"))
+    BOOK_SYNC_AUTO_MODE: str = os.getenv("BOOK_SYNC_AUTO_MODE", "refresh").strip().lower()
+    BOOK_SYNC_AUTO_TARGET_TOTAL: Optional[int] = (
+        int(os.getenv("BOOK_SYNC_AUTO_TARGET_TOTAL"))
+        if os.getenv("BOOK_SYNC_AUTO_TARGET_TOTAL")
+        else None
+    )
+    BOOK_SYNC_AUTO_DISPLAY: int = int(os.getenv("BOOK_SYNC_AUTO_DISPLAY", "100"))
+    BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY: int = int(os.getenv("BOOK_SYNC_AUTO_MAX_PAGES_PER_QUERY", "2"))
+    BOOK_SYNC_AUTO_SLEEP_SECONDS: float = float(os.getenv("BOOK_SYNC_AUTO_SLEEP_SECONDS", "0.2"))
+    BOOK_SYNC_AUTO_COMMIT_BATCH: int = int(os.getenv("BOOK_SYNC_AUTO_COMMIT_BATCH", "200"))
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"

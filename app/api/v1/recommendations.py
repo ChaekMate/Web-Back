@@ -5,6 +5,7 @@ AI 추천 API 엔드포인트
 import logging
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -67,6 +68,242 @@ THEME_LABELS = {
 def get_theme_label(theme: str | None) -> str:
     key = str(theme or "").strip().lower()
     return THEME_LABELS.get(key, str(theme or "추천"))
+
+
+def _clean_compare_phrase(value: str | None) -> str:
+    text = _localize_compare_text(value)
+    if not text:
+        return ""
+    return text.rstrip(".! ") + "."
+
+
+def _clean_compare_fragment(value: str | None) -> str:
+    text = _localize_compare_text(value)
+    if not text:
+        return ""
+    return text.rstrip(".! ")
+
+
+def _to_nominalized_compare_phrase(text: str) -> str:
+    value = text.strip().rstrip(".! ")
+    replacements = [
+        ("될 수 있습니다", "될 수 있다는"),
+        ("할 수 있습니다", "할 수 있다는"),
+        ("있을 수 있습니다", "있을 수 있다는"),
+        ("없을 수 있습니다", "없을 수 있다는"),
+        ("적합하지 않을 수 있습니다", "적합하지 않을 수 있다는"),
+        ("적합할 수 있습니다", "적합할 수 있다는"),
+        ("도움이 될 수 있습니다", "도움이 될 수 있다는"),
+        ("제공할 수 있습니다", "제공할 수 있다는"),
+        ("제공합니다", "제공한다는"),
+        ("도와줍니다", "도와준다는"),
+        ("보여줍니다", "보여준다는"),
+        ("다룹니다", "다룬다는"),
+        ("전합니다", "전한다는"),
+        ("이룹니다", "이룬다는"),
+        ("줍니다", "준다는"),
+        ("됩니다", "된다는"),
+        ("있습니다", "있다는"),
+        ("없습니다", "없다는"),
+        ("입니다", "이라는"),
+        ("합니다", "한다는"),
+        ("읽힙니다", "읽힌다는"),
+    ]
+    for src, dst in replacements:
+        if value.endswith(src):
+            return value[: -len(src)] + dst
+    return value
+
+
+def _compose_compare_reason_sentence(prefix: str, fragment: str, ending: str) -> str:
+    normalized = _to_nominalized_compare_phrase(fragment)
+    if not normalized:
+        return ""
+    return f"{prefix} {normalized} 점이 {ending}"
+
+
+def _localize_compare_text(value: str | None) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    replacements: list[tuple[str, str]] = [
+        (r"\btaste profile\b", "독서 성향"),
+        (r"\breading preference\b", "독서 취향"),
+        (r"\breading style\b", "독서 스타일"),
+        (r"\bfit score\b", "적합도"),
+        (r"\btheme\b", "테마"),
+        (r"\bcategory\b", "카테고리"),
+        (r"\bprofile\b", "성향"),
+        (r"\bpreference\b", "취향"),
+        (r"\bwork\b", "일과 커리어"),
+        (r"\bhealing\b", "힐링"),
+        (r"\bgrowth\b", "성장"),
+        (r"\bgoals?\b", "목표 달성"),
+        (r"\brelationship\b", "관계"),
+        (r"\blove\b", "사랑"),
+        (r"\blife\b", "삶"),
+        (r"\bpsychology\b", "심리"),
+        (r"\bhumanities\b", "인문"),
+        (r"\bhuman\b", "인문"),
+        (r"\bsociety\b", "사회"),
+        (r"\bsocial\b", "사회"),
+        (r"\beconomics?\b", "경제/경영"),
+        (r"\bbusiness\b", "경제/경영"),
+        (r"\bmanagement\b", "경제/경영"),
+        (r"\bscience\b", "과학"),
+        (r"\bhistory\b", "역사"),
+        (r"\bphilosophy\b", "철학"),
+        (r"\bnovel\b", "소설"),
+        (r"\bessay\b", "에세이"),
+        (r"\bpoetry\b", "시"),
+        (r"\bself-help\b", "자기계발"),
+        (r"\bselfhelp\b", "자기계발"),
+        (r"\btravel\b", "여행"),
+        (r"\bhealth\b", "건강"),
+        (r"\bpractical\b", "실용적인"),
+        (r"\banalytical\b", "분석적인"),
+        (r"\breflective\b", "사유적인"),
+        (r"\bimmersive\b", "몰입감 있는"),
+        (r"\bemotional\b", "감정적인"),
+        (r"\bgentle\b", "부드러운"),
+        (r"\blight\b", "가볍게 읽히는"),
+        (r"\bdense\b", "밀도 높은"),
+        (r"\bslow-paced\b", "차분한 호흡의"),
+        (r"\bfast-paced\b", "빠른 호흡의"),
+        (r"\bsteady\b", "안정적인"),
+        (r"\binspiring\b", "동기부여가 되는"),
+        (r"\bmotivational\b", "동기부여형"),
+    ]
+
+    for pattern, replacement in replacements:
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _make_unique_compare_comment(
+    comment: str,
+    existing_comments: set[str],
+    *,
+    is_recommended: bool,
+    fit_score: float,
+    blended_fit_score: float | None,
+) -> str:
+    if comment not in existing_comments:
+        return comment
+
+    score_text = f"{(blended_fit_score if blended_fit_score is not None else fit_score):.1f}점"
+    lines = [line.strip() for line in comment.split("\n") if line.strip()]
+    if not lines:
+        return comment
+
+    first_line_candidates = [
+        "해당 도서는 비교군 안에서 지금의 취향과 맞물리는 지점이 비교적 선명하게 드러나는 편입니다."
+        if is_recommended else
+        "해당 도서는 비교군 안에서 취향에 따라 체감 차이가 더 분명하게 갈릴 수 있는 선택지입니다.",
+        "이 도서는 성향 포인트가 또렷해, 비교해 볼수록 장단점이 명확하게 읽히는 편입니다.",
+        f"현재 {score_text} 적합도를 기준으로 볼 때, 이 도서는 다른 후보와는 결이 다른 선택지로 해석할 수 있습니다.",
+    ]
+
+    for candidate in first_line_candidates:
+        updated_lines = list(lines)
+        updated_lines[0] = candidate
+        updated = "\n".join(updated_lines[:5])
+        if updated not in existing_comments:
+            return updated
+
+    lines[-1] = f"비교군 안에서는 현재 {score_text} 적합도를 기준으로 다른 후보와 구분되는 포인트가 비교적 분명하게 보입니다."
+    return "\n".join(lines[:5])
+
+
+def _build_personalized_compare_summary(winner: dict[str, object]) -> str:
+    score_value = winner.get("blended_fit_score")
+    if score_value is None:
+        score_value = winner.get("fit_score")
+    try:
+        score_text = f"{float(score_value):.1f}점"
+    except (TypeError, ValueError):
+        score_text = "높은 점수"
+
+    primary_reason = _clean_compare_phrase(
+        (winner.get("ai_pros") or [None])[0] if isinstance(winner.get("ai_pros"), list) else winner.get("fit_reason")
+    ) or _clean_compare_phrase(str(winner.get("fit_reason") or ""))
+
+    if primary_reason:
+        return (
+            f"현재 비교군에서는 이 도서가 가장 높은 적합도인 {score_text}를 보여, 추천 도서로 우선 선택되었습니다. "
+            f"특히 {primary_reason[0].lower() + primary_reason[1:] if len(primary_reason) > 1 else primary_reason}는 점이 지금의 독서 성향과 잘 맞닿아 있습니다."
+        )
+
+    return (
+        f"현재 비교군에서는 이 도서가 가장 높은 적합도인 {score_text}를 보여, 추천 도서로 우선 선택되었습니다. "
+        "관심 주제와 읽기 흐름이 비교적 안정적으로 맞물려, 지금의 취향에 가장 무난하게 이어질 가능성이 높습니다."
+    )
+
+
+def _build_personalized_compare_comment(
+    *,
+    fit_score: float,
+    blended_fit_score: float | None,
+    fit_reason: str,
+    ai_pros: list[str],
+    ai_cons: list[str],
+    is_recommended: bool,
+) -> str:
+    score_value = blended_fit_score if blended_fit_score is not None else fit_score
+    score_text = f"{score_value:.1f}점"
+    lines: list[str] = []
+
+    if is_recommended:
+        lines.append("이 책은 지금 비교한 도서들 가운데 현재의 취향과 가장 안정적으로 맞닿아 있어, 우선 추천하기 좋은 선택지로 보입니다.")
+    else:
+        lines.append("이 책은 비교 대상 가운데 결이 분명한 편이라, 취향이 맞는다면 더 선명한 만족감을 줄 수 있는 도서입니다.")
+
+    if score_value >= 75:
+        lines.append(f"현재 적합도는 {score_text}로 높은 편이라, 사용자의 독서 성향과 자연스럽게 이어질 가능성이 큽니다.")
+    elif score_value >= 55:
+        lines.append(f"현재 적합도는 {score_text} 수준으로, 지금의 관심사와 읽기 흐름에 무난하게 스며들 가능성이 있습니다.")
+    else:
+        lines.append(f"현재 적합도는 {score_text}로 아주 높은 편은 아니지만, 특정 주제나 읽는 목적이 분명하다면 충분히 매력적으로 다가올 수 있습니다.")
+
+    primary_reason = _clean_compare_fragment(ai_pros[0] if ai_pros else fit_reason)
+    if primary_reason:
+        lines.append(
+            _compose_compare_reason_sentence(
+                "특히",
+                primary_reason[0].lower() + primary_reason[1:] if len(primary_reason) > 1 else primary_reason,
+                "지금의 관심사와 자연스럽게 이어집니다.",
+            )
+        )
+    else:
+        lines.append("읽는 흐름과 관심 주제가 자연스럽게 이어져, 비교 과정에서도 무리 없이 손이 갈 만한 책으로 읽힙니다.")
+
+    secondary_reason = _clean_compare_fragment(ai_pros[1] if len(ai_pros) > 1 else "")
+    if secondary_reason:
+        lines.append(
+            _compose_compare_reason_sentence(
+                "또한",
+                secondary_reason[0].lower() + secondary_reason[1:] if len(secondary_reason) > 1 else secondary_reason,
+                "이 책의 강점으로 볼 수 있습니다.",
+            )
+        )
+    else:
+        lines.append("몰입감과 정보 밀도의 균형도 비교적 안정적이라, 지금 찾는 독서 경험에 잘 맞을 가능성이 큽니다.")
+
+    caution = _clean_compare_fragment(ai_cons[0] if ai_cons else "")
+    if caution:
+        lines.append(
+            _compose_compare_reason_sentence(
+                "다만",
+                caution[0].lower() + caution[1:] if len(caution) > 1 else caution,
+                "미리 염두에 두고 고르는 편이 좋습니다.",
+            )
+        )
+    else:
+        lines.append("다만 기대하는 읽기 리듬이나 난이도에 따라 체감 만족도는 달라질 수 있으니, 취향 포인트를 함께 보는 편이 좋습니다.")
+
+    return "\n".join(lines[:5])
 
 
 def _build_home_personalized_cache_key(user_id: int, limit: int, profile) -> str:
@@ -1031,7 +1268,20 @@ def compare_books_personalized(
 
     insight_map = ai_compare.get("insights", {})
 
+    if result["books"]:
+        recommended_book_id = max(
+            result["books"],
+            key=lambda item: (
+                float((insight_map.get(item["id"]) or {}).get("blended_fit_score") or item.get("fit_score") or 0.0),
+                float((insight_map.get(item["id"]) or {}).get("ai_fit_score") or 0.0),
+                float(item.get("fit_score") or 0.0),
+            ),
+        )["id"]
+    else:
+        recommended_book_id = result["recommended_book_id"]
+
     merged_books = []
+    used_ai_comments: set[str] = set()
     for book_result in result["books"]:
         payload = dict(book_result)
         insight = insight_map.get(payload["id"]) or {}
@@ -1039,16 +1289,34 @@ def compare_books_personalized(
         payload["blended_fit_score"] = insight.get("blended_fit_score")
         payload["ai_pros"] = insight.get("pros", [])
         payload["ai_cons"] = insight.get("cons", [])
+        payload["ai_comment"] = _build_personalized_compare_comment(
+            fit_score=float(payload.get("fit_score") or 0.0),
+            blended_fit_score=float(payload.get("blended_fit_score")) if payload.get("blended_fit_score") is not None else None,
+            fit_reason=payload.get("fit_reason") or "",
+            ai_pros=payload.get("ai_pros") or [],
+            ai_cons=payload.get("ai_cons") or [],
+            is_recommended=(payload.get("id") == recommended_book_id),
+        )
+        payload["ai_comment"] = _make_unique_compare_comment(
+            payload["ai_comment"],
+            used_ai_comments,
+            is_recommended=(payload.get("id") == recommended_book_id),
+            fit_score=float(payload.get("fit_score") or 0.0),
+            blended_fit_score=float(payload.get("blended_fit_score")) if payload.get("blended_fit_score") is not None else None,
+        )
+        used_ai_comments.add(payload["ai_comment"])
         merged_books.append(payload)
 
     merged_books.sort(
         key=lambda item: float(item.get("blended_fit_score") or item.get("fit_score") or 0.0),
         reverse=True,
     )
+    if merged_books:
+        recommended_book_id = int(merged_books[0]["id"])
     books = [PersonalizedBookFit.model_validate(book_result) for book_result in merged_books]
 
-    recommended_book_id = ai_compare.get("winner_book_id") or result["recommended_book_id"]
-    recommended_reason = ai_compare.get("summary") or result["recommended_reason"]
+    winner_payload = next((item for item in merged_books if int(item["id"]) == recommended_book_id), None)
+    recommended_reason = _build_personalized_compare_summary(winner_payload) if winner_payload else result["recommended_reason"]
 
     return PersonalizedCompareResponse(
         success=True,
@@ -1056,7 +1324,7 @@ def compare_books_personalized(
         recommended_reason=recommended_reason,
         books=books,
         not_found_ids=result["not_found_ids"],
-        ai_summary=ai_compare.get("summary"),
+        ai_summary=recommended_reason,
         ai_provider=ai_compare.get("provider"),
         ai_model=ai_compare.get("model"),
     )
