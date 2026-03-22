@@ -22,6 +22,7 @@ from app.models.user import User
 from app.models.user_follow import UserFollow
 from app.models.user_phone_number import UserPhoneNumber
 from app.models.wishlist import Wishlist
+from app.services.object_storage_service import object_storage_service
 from app.services.personalization_consent_service import (
     PersonalizationConsentService,
     CONSENT_AGREED,
@@ -34,6 +35,7 @@ DEFAULT_PROFILE_IMAGE = (
     "/src/images/default-profile.svg"
 )
 PROFILE_UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent.parent / "static" / "profile-images"
+PROFILE_UPLOAD_URL_PREFIX = "/static/profile-images"
 ALLOWED_PROFILE_GENDERS = {"male", "female"}
 
 
@@ -568,18 +570,26 @@ async def upload_mypage_avatar(
     if len(content) > max_bytes:
         raise HTTPException(status_code=400, detail="이미지 파일 크기는 5MB 이하만 가능합니다.")
 
-    PROFILE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"user-{current_user.id}-{uuid4().hex}{extension}"
-    save_path = PROFILE_UPLOAD_DIR / filename
-    with open(save_path, "wb") as image_file:
-        image_file.write(content)
-
-    avatar_path = f"/static/profile-images/{filename}"
     user_profile = get_or_create_user_profile(db, current_user.id)
+    previous_avatar_url = user_profile.avatar_url
+    avatar_path = object_storage_service.upload_bytes(
+        content=content,
+        object_key=f"profile-images/user-{current_user.id}-{uuid4().hex}{extension}",
+        content_type=file.content_type,
+        local_dir=PROFILE_UPLOAD_DIR,
+        local_url_prefix=PROFILE_UPLOAD_URL_PREFIX,
+    )
     user_profile.avatar_url = avatar_path
     db.add(user_profile)
     db.commit()
     db.refresh(user_profile)
+
+    if previous_avatar_url and previous_avatar_url not in {DEFAULT_PROFILE_IMAGE, avatar_path}:
+        object_storage_service.delete_by_url(
+            previous_avatar_url,
+            local_dir=PROFILE_UPLOAD_DIR,
+            local_url_prefix=PROFILE_UPLOAD_URL_PREFIX,
+        )
 
     return {
         "success": True,

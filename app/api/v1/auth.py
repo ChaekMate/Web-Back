@@ -83,8 +83,11 @@ def _decode_social_complete_token(token: str) -> dict:
     ) from last_error
 
 
-def _auth_callback_url(**params: str) -> str:
-    return f"{settings.FRONTEND_URL}/auth-callback.html?{urllib.parse.urlencode({'v': AUTH_CALLBACK_VERSION, **params})}"
+def _auth_callback_url(*, fragment_params: dict[str, str] | None = None, **params: str) -> str:
+    url = f"{settings.FRONTEND_URL}/auth-callback.html?{urllib.parse.urlencode({'v': AUTH_CALLBACK_VERSION, **params})}"
+    if fragment_params:
+        url = f"{url}#{urllib.parse.urlencode(fragment_params)}"
+    return url
 
 
 def _provider_error_redirect(error_code: str) -> RedirectResponse:
@@ -94,11 +97,25 @@ def _provider_error_redirect(error_code: str) -> RedirectResponse:
 def _successful_callback_response(*, user: User, is_new_user: bool) -> RedirectResponse:
     access_token = create_access_token({"sub": user.email})
     refresh_token = create_refresh_token({"sub": user.email})
+    callback_kwargs: dict[str, str] = {
+        "login": "success",
+        "is_new_user": "1" if is_new_user else "0",
+    }
+    fragment_params: dict[str, str] | None = None
+    if settings.requires_frontend_token_bridge:
+        callback_kwargs["token_mode"] = "direct"
+        fragment_params = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        }
     response = RedirectResponse(
-        url=_auth_callback_url(login="success", is_new_user="1" if is_new_user else "0"),
+        url=_auth_callback_url(fragment_params=fragment_params, **callback_kwargs),
         status_code=status.HTTP_302_FOUND,
     )
-    set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
+    if settings.requires_frontend_token_bridge:
+        clear_auth_cookies(response)
+    else:
+        set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
     return response
 
 
@@ -172,8 +189,11 @@ def refresh_access_token(
 
     access_token = create_access_token({"sub": user.email})
     refresh_token = create_refresh_token({"sub": user.email})
-    response = JSONResponse(_token_response_payload(access_token=access_token))
-    set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
+    response = JSONResponse(_token_response_payload(access_token=access_token, refresh_token=refresh_token))
+    if payload and payload.refresh_token:
+        clear_auth_cookies(response)
+    else:
+        set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
     record_security_event(action="refresh_token_issued", request=request, user=user, status_code=200)
     return response
 
@@ -368,8 +388,11 @@ def complete_social_signup(request: Request, body: SocialCompleteRequest, db: Se
     if existing_by_oauth:
         access_token = create_access_token({"sub": existing_by_oauth.email})
         refresh_token = create_refresh_token({"sub": existing_by_oauth.email})
-        response = JSONResponse(_token_response_payload(access_token=access_token))
-        set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
+        response = JSONResponse(_token_response_payload(access_token=access_token, refresh_token=refresh_token))
+        if settings.requires_frontend_token_bridge:
+            clear_auth_cookies(response)
+        else:
+            set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
         record_security_event(action="social_complete_existing_login", request=request, user=existing_by_oauth, status_code=200)
         return response
 
@@ -390,8 +413,13 @@ def complete_social_signup(request: Request, body: SocialCompleteRequest, db: Se
     )
     access_token = create_access_token({"sub": user.email})
     refresh_token = create_refresh_token({"sub": user.email})
-    response = JSONResponse(_token_response_payload(access_token=access_token, is_new_user=is_new_user))
-    set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
+    response = JSONResponse(
+        _token_response_payload(access_token=access_token, refresh_token=refresh_token, is_new_user=is_new_user)
+    )
+    if settings.requires_frontend_token_bridge:
+        clear_auth_cookies(response)
+    else:
+        set_auth_cookies(response, access_token=access_token, refresh_token=refresh_token)
     record_security_event(action="social_complete_signup_success", request=request, user=user, status_code=200)
     return response
 

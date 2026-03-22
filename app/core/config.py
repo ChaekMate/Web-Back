@@ -24,6 +24,51 @@ def _parse_csv(value: str | None, default: list[str] | None = None) -> list[str]
     return [item.strip() for item in str(value).split(",") if item.strip()]
 
 
+def _strip_trailing_slash(value: str) -> str:
+    return str(value).rstrip("/")
+
+
+def _default_local_origin(
+    port: str,
+    *,
+    host_env: str,
+    scheme_env: str,
+    default_host: str = "127.0.0.1",
+) -> str:
+    host = (os.getenv(host_env) or os.getenv("LOCAL_DEV_HOST") or default_host).strip() or default_host
+    scheme = (os.getenv(scheme_env) or os.getenv("LOCAL_DEV_SCHEME") or "http").strip().lower() or "http"
+    return f"{scheme}://{host}:{port}"
+
+
+def _env_or_default_url(env_name: str, default_url: str) -> str:
+    value = os.getenv(env_name)
+    if value and value.strip():
+        return _strip_trailing_slash(value.strip())
+    return _strip_trailing_slash(default_url)
+
+
+def _default_local_frontend_origins() -> list[str]:
+    host = (os.getenv("LOCAL_DEV_FRONTEND_HOST") or os.getenv("LOCAL_DEV_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    http_ports = _parse_csv(os.getenv("LOCAL_DEV_FRONTEND_PORTS"), default=["3000", "4173", "5173"])
+    https_ports = _parse_csv(os.getenv("LOCAL_DEV_FRONTEND_HTTPS_PORTS"), default=[])
+    origins = [f"http://{host}:{port}" for port in http_ports]
+    origins.extend(f"https://{host}:{port}" for port in https_ports)
+    return origins
+
+
+def _default_trusted_hosts(*urls: str) -> list[str]:
+    hosts = {"127.0.0.1", "testserver"}
+    for value in urls:
+        parsed = urlparse(value)
+        if parsed.hostname:
+            hosts.add(parsed.hostname)
+    return sorted(hosts)
+
+
+def _build_callback_url(base_url: str, path: str) -> str:
+    return f"{_strip_trailing_slash(base_url)}{path}"
+
+
 class Settings:
     """애플리케이션 설정"""
 
@@ -37,6 +82,14 @@ class Settings:
     # ==================== 서버 설정 ====================
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8000"))
+    BACKEND_PUBLIC_URL: str = _env_or_default_url(
+        "BACKEND_PUBLIC_URL",
+        _default_local_origin(
+            os.getenv("LOCAL_DEV_BACKEND_PORT") or os.getenv("PORT") or "8000",
+            host_env="LOCAL_DEV_BACKEND_HOST",
+            scheme_env="LOCAL_DEV_BACKEND_SCHEME",
+        ),
+    )
 
     # ==================== 데이터베이스 ====================
     DATABASE_URL: str = os.getenv("DATABASE_URL", "")
@@ -44,22 +97,25 @@ class Settings:
     # Google OAuth
     GOOGLE_CLIENT_ID: Optional[str] = os.getenv("GOOGLE_CLIENT_ID")
     GOOGLE_CLIENT_SECRET: Optional[str] = os.getenv("GOOGLE_CLIENT_SECRET")
-    GOOGLE_REDIRECT_URI: str = os.getenv(
-        "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/v1/auth/google/callback"
+    GOOGLE_REDIRECT_URI: str = _env_or_default_url(
+        "GOOGLE_REDIRECT_URI",
+        _build_callback_url(BACKEND_PUBLIC_URL, "/api/v1/auth/google/callback"),
     )
 
     # Kakao OAuth
     KAKAO_CLIENT_ID: Optional[str] = os.getenv("KAKAO_CLIENT_ID")
     KAKAO_CLIENT_SECRET: Optional[str] = os.getenv("KAKAO_CLIENT_SECRET")
-    KAKAO_REDIRECT_URI: str = os.getenv(
-        "KAKAO_REDIRECT_URI", "http://localhost:8000/api/v1/auth/kakao/callback"
+    KAKAO_REDIRECT_URI: str = _env_or_default_url(
+        "KAKAO_REDIRECT_URI",
+        _build_callback_url(BACKEND_PUBLIC_URL, "/api/v1/auth/kakao/callback"),
     )
 
     # Naver OAuth (로그인용)
     NAVER_LOGIN_CLIENT_ID: Optional[str] = os.getenv("NAVER_LOGIN_CLIENT_ID")
     NAVER_LOGIN_CLIENT_SECRET: Optional[str] = os.getenv("NAVER_LOGIN_CLIENT_SECRET")
-    NAVER_LOGIN_REDIRECT_URI: str = os.getenv(
-        "NAVER_LOGIN_REDIRECT_URI", "http://localhost:8000/api/v1/auth/naver/callback"
+    NAVER_LOGIN_REDIRECT_URI: str = _env_or_default_url(
+        "NAVER_LOGIN_REDIRECT_URI",
+        _build_callback_url(BACKEND_PUBLIC_URL, "/api/v1/auth/naver/callback"),
     )
 
     class Config:
@@ -67,7 +123,14 @@ class Settings:
         case_sensitive = True
 
     # ==================== 프론트엔드 설정 ====================
-    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000")
+    FRONTEND_URL: str = _env_or_default_url(
+        "FRONTEND_URL",
+        _default_local_origin(
+            os.getenv("LOCAL_DEV_FRONTEND_PORT") or "3000",
+            host_env="LOCAL_DEV_FRONTEND_HOST",
+            scheme_env="LOCAL_DEV_FRONTEND_SCHEME",
+        ),
+    )
 
     # ==================== 외부 API ====================
     # Naver Books API
@@ -80,14 +143,12 @@ class Settings:
     # ==================== CORS 설정 ====================
     CORS_ORIGINS: list[str] = _parse_csv(
         os.getenv("CORS_ORIGINS"),
-        default=[
-            "http://localhost:3000",
-            "http://localhost:5173",
-            "http://127.0.0.1:3000",
-            "http://127.0.0.1:5173",
-            "https://localhost:3000",
-            "https://127.0.0.1:3000",
-        ],
+        default=sorted(
+            {
+                FRONTEND_URL,
+                *([] if ENVIRONMENT == "production" else _default_local_frontend_origins()),
+            }
+        ),
     )
     CORS_ALLOW_METHODS: list[str] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
     CORS_ALLOW_HEADERS: list[str] = [
@@ -125,7 +186,7 @@ class Settings:
     CSRF_TOKEN_BYTES: int = int(os.getenv("CSRF_TOKEN_BYTES", "32"))
     TRUSTED_HOSTS: list[str] = _parse_csv(
         os.getenv("TRUSTED_HOSTS"),
-        default=["localhost", "127.0.0.1", "testserver"],
+        default=_default_trusted_hosts(BACKEND_PUBLIC_URL, FRONTEND_URL),
     )
     RATE_LIMIT_WINDOW_SECONDS: int = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
     RATE_LIMIT_REQUESTS: int = int(os.getenv("RATE_LIMIT_REQUESTS", "240"))
@@ -199,13 +260,29 @@ class Settings:
     UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", "uploads")
     MAX_UPLOAD_SIZE: int = 10 * 1024 * 1024  # 10MB
     MAX_REQUEST_BODY_SIZE: int = int(os.getenv("MAX_REQUEST_BODY_SIZE", str(2 * 1024 * 1024)))
+    OBJECT_STORAGE_PROVIDER: str = os.getenv("OBJECT_STORAGE_PROVIDER", "local").strip().lower()
+    R2_ACCOUNT_ID: str = os.getenv("R2_ACCOUNT_ID", "").strip()
+    R2_ACCESS_KEY_ID: str = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    R2_SECRET_ACCESS_KEY: str = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    R2_BUCKET_NAME: str = os.getenv("R2_BUCKET_NAME", "").strip()
+    R2_REGION: str = os.getenv("R2_REGION", "auto").strip() or "auto"
+    R2_ENDPOINT_URL: str = _env_or_default_url(
+        "R2_ENDPOINT_URL",
+        f"https://{os.getenv('R2_ACCOUNT_ID', '').strip()}.r2.cloudflarestorage.com"
+        if os.getenv("R2_ACCOUNT_ID", "").strip()
+        else "",
+    )
+    R2_PUBLIC_BASE_URL: str = _env_or_default_url("R2_PUBLIC_BASE_URL", "")
 
     # ==================== 페이징 설정 ====================
     DEFAULT_PAGE_SIZE: int = 20
     MAX_PAGE_SIZE: int = 100
 
     # ==================== 도서 동기화 스케줄 설정 ====================
-    BOOK_SYNC_AUTO_ENABLED: bool = _parse_bool(os.getenv("BOOK_SYNC_AUTO_ENABLED"), default=True)
+    BOOK_SYNC_AUTO_ENABLED: bool = _parse_bool(
+        os.getenv("BOOK_SYNC_AUTO_ENABLED"),
+        default=ENVIRONMENT != "production",
+    )
     BOOK_SYNC_AUTO_HOUR: int = int(os.getenv("BOOK_SYNC_AUTO_HOUR", "4"))
     BOOK_SYNC_AUTO_MINUTE: int = int(os.getenv("BOOK_SYNC_AUTO_MINUTE", "0"))
     BOOK_SYNC_AUTO_MODE: str = os.getenv("BOOK_SYNC_AUTO_MODE", "refresh").strip().lower()
@@ -234,13 +311,32 @@ class Settings:
         return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else self.FRONTEND_URL
 
     @property
+    def backend_origin(self) -> str:
+        parsed = urlparse(self.BACKEND_PUBLIC_URL)
+        return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else self.BACKEND_PUBLIC_URL
+
+    @property
+    def auth_cookie_bridge_available(self) -> bool:
+        frontend_host = urlparse(self.FRONTEND_URL).hostname or ""
+        backend_host = urlparse(self.BACKEND_PUBLIC_URL).hostname or ""
+        if not frontend_host or not backend_host:
+            return False
+        if self.COOKIE_DOMAIN:
+            cookie_scope = self.COOKIE_DOMAIN.lstrip(".").lower()
+            return frontend_host.lower().endswith(cookie_scope) and backend_host.lower().endswith(cookie_scope)
+        return frontend_host.lower() == backend_host.lower()
+
+    @property
+    def requires_frontend_token_bridge(self) -> bool:
+        return not self.auth_cookie_bridge_available
+
+    @property
     def csp_policy(self) -> str:
         connect_sources = sorted(
             {
                 "'self'",
                 self.frontend_origin,
-                "http://127.0.0.1:8000",
-                "http://localhost:8000",
+                self.backend_origin,
                 "https://accounts.google.com",
                 "https://oauth2.googleapis.com",
                 "https://www.googleapis.com",

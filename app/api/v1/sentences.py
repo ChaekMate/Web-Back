@@ -26,6 +26,7 @@ from app.models.user import User
 from app.models.user_follow import UserFollow
 from app.models.mypage_profile import MyPageProfile
 from app.services.ai_feature_service import AIFeatureService
+from app.services.object_storage_service import object_storage_service
 from app.services.notification_service import (
     create_follow_notification,
     create_sentence_bookmark_notification,
@@ -39,6 +40,7 @@ router = APIRouter()
 DEFAULT_IMAGE = "/src/images/default-profile.svg"
 DEFAULT_AVATAR = "/src/images/default-profile.svg"
 SENTENCE_UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent.parent / "static" / "sentence-images"
+SENTENCE_UPLOAD_URL_PREFIX = "/static/sentence-images"
 SENTENCE_AI_COMMENT_CACHE_TTL = timedelta(minutes=40)
 SENTENCE_AI_COMMENT_CACHE_VERSION = "v2"
 _sentence_ai_comment_cache: Dict[str, tuple[datetime, dict]] = {}
@@ -355,15 +357,11 @@ def to_static_image_url(request: Request, url_path: str) -> str:
 
 
 def delete_uploaded_sentence_image(image_url: Optional[str]) -> None:
-    if not image_url or "/static/sentence-images/" not in image_url:
-        return
-    try:
-        image_name = image_url.split("/static/sentence-images/")[1]
-        image_path = SENTENCE_UPLOAD_DIR / image_name
-        if image_path.exists():
-            image_path.unlink()
-    except Exception:
-        pass
+    object_storage_service.delete_by_url(
+        image_url,
+        local_dir=SENTENCE_UPLOAD_DIR,
+        local_url_prefix=SENTENCE_UPLOAD_URL_PREFIX,
+    )
 
 
 def normalize_profile_image_url(raw_url: Optional[str]) -> str:
@@ -761,21 +759,20 @@ async def upload_sentence_image(
     if not file.content_type or not file.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Only image files are allowed")
 
-    SENTENCE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     suffix = Path(file.filename or "").suffix.lower() or ".jpg"
     safe_suffix = suffix if suffix in {".jpg", ".jpeg", ".png", ".webp", ".gif"} else ".jpg"
-    filename = f"{current_user.id}_{uuid4().hex}{safe_suffix}"
-    save_path = SENTENCE_UPLOAD_DIR / filename
-
     file_bytes = await file.read()
     if len(file_bytes) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Image size must be 10MB or less")
 
-    with open(save_path, "wb") as f:
-        f.write(file_bytes)
-
-    url_path = f"/static/sentence-images/{filename}"
-    return {"success": True, "data": {"image_url": to_static_image_url(request, url_path), "path": url_path}}
+    stored_url = object_storage_service.upload_bytes(
+        content=file_bytes,
+        object_key=f"sentence-images/{current_user.id}_{uuid4().hex}{safe_suffix}",
+        content_type=file.content_type,
+        local_dir=SENTENCE_UPLOAD_DIR,
+        local_url_prefix=SENTENCE_UPLOAD_URL_PREFIX,
+    )
+    return {"success": True, "data": {"image_url": to_static_image_url(request, stored_url), "path": stored_url}}
 
 
 @router.delete("/{sentence_id}")
