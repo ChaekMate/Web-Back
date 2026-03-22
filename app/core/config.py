@@ -154,6 +154,8 @@ class Settings:
     CORS_ALLOW_HEADERS: list[str] = [
         "Authorization",
         "Content-Type",
+        "Cache-Control",
+        "Pragma",
         "X-CSRF-Token",
         "X-Request-ID",
         "X-Tenant-ID",
