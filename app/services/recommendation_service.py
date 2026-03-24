@@ -2,6 +2,7 @@
 AI 추천 비즈니스 로직
 """
 
+from datetime import datetime, timedelta
 from sqlalchemy import or_, func
 from sqlalchemy.orm import Session
 from typing import List, Tuple, Optional
@@ -14,6 +15,8 @@ import re
 
 class RecommendationService:
     """AI 추천 관련 비즈니스 로직"""
+
+    RECENT_BESTSELLER_WINDOW_DAYS = 90
     
     # 키워드 매핑
     KEYWORD_MAPPING = {
@@ -210,6 +213,21 @@ class RecommendationService:
     @staticmethod
     def parse_recommended_book_ids(raw: Optional[str]) -> List[int]:
         return RecommendationService._parse_book_ids(raw)
+
+    @staticmethod
+    def _recent_bestseller_cutoff_date():
+        return (datetime.now() - timedelta(days=RecommendationService.RECENT_BESTSELLER_WINDOW_DAYS)).date()
+
+    @staticmethod
+    def _order_recent_popular(query):
+        return query.order_by(
+            Book.is_popular.desc(),
+            Book.click_count.desc(),
+            Book.review_count.desc(),
+            Book.rating.desc(),
+            Book.published_date.desc(),
+            Book.id.desc(),
+        )
 
     @staticmethod
     def classify_user_intent(message: str) -> str:
@@ -704,6 +722,7 @@ class RecommendationService:
         pool_size = max(limit * 8, 30)
         query_terms = RecommendationService._extract_query_terms(message)
         active_intents = RecommendationService._extract_active_intents(message)
+        recent_cutoff_date = RecommendationService._recent_bestseller_cutoff_date()
 
         # 저자/제목 고유명사 매칭을 최우선으로 가져온다.
         strong_entity_books: List[Book] = []
@@ -786,24 +805,43 @@ class RecommendationService:
             if excluded_ids:
                 matched_query = matched_query.filter(~Book.id.in_(excluded_ids))
             matched_books = (
-                matched_query
-                .filter(or_(*filters))
-                .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                RecommendationService._order_recent_popular(
+                    matched_query.filter(or_(*filters))
+                )
                 .limit(max(limit * 3, 24))
                 .all()
             )
 
+        recent_priority_query = db.query(Book).filter(Book.published_date >= recent_cutoff_date)
+        if target_themes:
+            recent_priority_query = recent_priority_query.filter(Book.theme.in_(target_themes))
+        if excluded_ids:
+            recent_priority_query = recent_priority_query.filter(~Book.id.in_(excluded_ids))
+        recent_priority_books = (
+            RecommendationService._order_recent_popular(recent_priority_query)
+            .limit(max(limit * 4, 24))
+            .all()
+        )
+
+        broader_recent_query = db.query(Book).filter(Book.published_date >= recent_cutoff_date)
+        if excluded_ids:
+            broader_recent_query = broader_recent_query.filter(~Book.id.in_(excluded_ids))
+        broader_recent_books = (
+            RecommendationService._order_recent_popular(broader_recent_query)
+            .limit(max(limit * 4, 24))
+            .all()
+        )
+
         base_pool = (
-            themed_query
-            .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            RecommendationService._order_recent_popular(themed_query)
             .limit(pool_size)
             .all()
         )
 
-        # 텍스트 직접 매칭된 도서를 우선 배치하고, 나머지는 테마 풀로 채운다.
+        # 최근 3개월 인기/베스트셀러를 우선 배치하고, 나머지는 테마 풀로 채운다.
         book_pool: List[Book] = []
         seen_ids = set()
-        for book in strong_entity_books + matched_books + base_pool:
+        for book in strong_entity_books + recent_priority_books + matched_books + broader_recent_books + base_pool:
             if book.id in seen_ids:
                 continue
             seen_ids.add(book.id)
@@ -818,8 +856,7 @@ class RecommendationService:
             if current_ids:
                 fallback_query = fallback_query.filter(~Book.id.in_(current_ids))
             fallback_books = (
-                fallback_query
-                .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                RecommendationService._order_recent_popular(fallback_query)
                 .limit(limit - len(book_pool))
                 .all()
             )

@@ -63,11 +63,75 @@ THEME_LABELS = {
     "goals": "목표 달성",
     "chat": "대화",
 }
+RECENT_BESTSELLER_WINDOW_DAYS = 90
 
 
 def get_theme_label(theme: str | None) -> str:
     key = str(theme or "").strip().lower()
     return THEME_LABELS.get(key, str(theme or "추천"))
+
+
+def _recent_bestseller_cutoff_date():
+    return (datetime.now() - timedelta(days=RECENT_BESTSELLER_WINDOW_DAYS)).date()
+
+
+def _is_recent_popular_book(book: Book) -> bool:
+    published_date = getattr(book, "published_date", None)
+    if not published_date or published_date < _recent_bestseller_cutoff_date():
+        return False
+    return bool(getattr(book, "is_popular", False)) or int(getattr(book, "click_count", 0) or 0) > 0
+
+
+def _required_recent_popular_count(limit: int) -> int:
+    if limit >= 5:
+        return 3
+    if limit >= 3:
+        return 2
+    return 1
+
+
+def _enforce_recent_popular_mix(selected_books: list[Book], candidate_books: list[Book], limit: int) -> list[Book]:
+    recent_candidates = [book for book in candidate_books if _is_recent_popular_book(book)]
+    if not recent_candidates:
+        return selected_books[:limit]
+
+    required_recent = min(_required_recent_popular_count(limit), len(recent_candidates))
+    ordered: list[Book] = []
+    seen_ids: set[int] = set()
+
+    for book in selected_books:
+        if _is_recent_popular_book(book) and book.id not in seen_ids:
+            ordered.append(book)
+            seen_ids.add(book.id)
+            if len(ordered) >= required_recent:
+                break
+
+    if len(ordered) < required_recent:
+        for book in recent_candidates:
+            if book.id in seen_ids:
+                continue
+            ordered.append(book)
+            seen_ids.add(book.id)
+            if len(ordered) >= required_recent:
+                break
+
+    for book in selected_books:
+        if book.id in seen_ids:
+            continue
+        ordered.append(book)
+        seen_ids.add(book.id)
+        if len(ordered) >= limit:
+            return ordered[:limit]
+
+    for book in candidate_books:
+        if book.id in seen_ids:
+            continue
+        ordered.append(book)
+        seen_ids.add(book.id)
+        if len(ordered) >= limit:
+            break
+
+    return ordered[:limit]
 
 
 def _clean_compare_phrase(value: str | None) -> str:
@@ -805,7 +869,14 @@ def chat_recommendation(
         if existing_ids:
             extra_query = extra_query.filter(~Book.id.in_(existing_ids))
         extra_books = (
-            extra_query.order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            extra_query.order_by(
+                Book.is_popular.desc(),
+                Book.click_count.desc(),
+                Book.review_count.desc(),
+                Book.rating.desc(),
+                Book.published_date.desc(),
+                Book.id.desc(),
+            )
             .limit(5 - len(books))
             .all()
         )
@@ -814,7 +885,14 @@ def chat_recommendation(
             if existing_ids:
                 fallback_extra_query = fallback_extra_query.filter(~Book.id.in_(existing_ids))
             fallback_extra_books = (
-                fallback_extra_query.order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                fallback_extra_query.order_by(
+                    Book.is_popular.desc(),
+                    Book.click_count.desc(),
+                    Book.review_count.desc(),
+                    Book.rating.desc(),
+                    Book.published_date.desc(),
+                    Book.id.desc(),
+                )
                 .limit((5 - len(books)) - len(extra_books))
                 .all()
             )
@@ -823,13 +901,19 @@ def chat_recommendation(
 
     # 2) 개인 성향 + 모델 라우팅 기반 AI 추천
     ai_result = AIFeatureService.recommend_books(
-        message=request.message,
+        message=(
+            f"{request.message}\n"
+            "추가 지침: 최근 3개월 이내 인기도서/베스트셀러를 우선 추천하고, "
+            "최종 5권 중 최소 3권은 최신 인기 도서로 구성해줘. "
+            "오래된 책만 반복해서 추천하지 마."
+        ),
         profile_summary=profile_summary or "",
         candidate_books=books,
         top_k=min(5, len(books)),
     )
 
     selected_books = ai_result.get("books") or books
+    selected_books = _enforce_recent_popular_mix(selected_books, books, min(5, len(selected_books) or 5))
     ai_message = ai_result.get("analysis") or fallback_message
     reason_map = ai_result.get("reasons") or {}
     fallback_applied = ai_result.get("provider") == "fallback"
@@ -939,6 +1023,7 @@ def get_home_personalized_books(
             return cached_response
 
     candidate_limit = max(24, limit * 8)
+    recent_cutoff_date = _recent_bestseller_cutoff_date()
     if profile:
         serialized = PersonalizationService.serialize_profile(profile)
         preferred_themes = [
@@ -947,12 +1032,55 @@ def get_home_personalized_books(
             if isinstance(item, dict) and str(item.get("name", "")).strip()
         ][:3]
 
-        candidate_query = db.query(Book)
+        candidate_query = db.query(Book).filter(Book.published_date >= recent_cutoff_date)
         if preferred_themes:
             candidate_query = candidate_query.filter(Book.theme.in_(preferred_themes))
         candidate_books = (
             candidate_query
-            .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+            .order_by(
+                Book.is_popular.desc(),
+                Book.click_count.desc(),
+                Book.review_count.desc(),
+                Book.rating.desc(),
+                Book.published_date.desc(),
+                Book.id.desc(),
+            )
+            .limit(candidate_limit)
+            .all()
+        )
+        if len(candidate_books) < max(12, limit * 4):
+            existing_ids = {book.id for book in candidate_books}
+            supplement_query = db.query(Book)
+            if existing_ids:
+                supplement_query = supplement_query.filter(~Book.id.in_(existing_ids))
+            if preferred_themes:
+                supplement_query = supplement_query.filter(Book.theme.in_(preferred_themes))
+            supplements = (
+                supplement_query
+                .order_by(
+                    Book.is_popular.desc(),
+                    Book.click_count.desc(),
+                    Book.review_count.desc(),
+                    Book.rating.desc(),
+                    Book.published_date.desc(),
+                    Book.id.desc(),
+                )
+                .limit(max(12, limit * 4) - len(candidate_books))
+                .all()
+            )
+            candidate_books.extend(supplements)
+    else:
+        candidate_books = (
+            db.query(Book)
+            .filter(Book.published_date >= recent_cutoff_date)
+            .order_by(
+                Book.is_popular.desc(),
+                Book.click_count.desc(),
+                Book.review_count.desc(),
+                Book.rating.desc(),
+                Book.published_date.desc(),
+                Book.id.desc(),
+            )
             .limit(candidate_limit)
             .all()
         )
@@ -963,18 +1091,18 @@ def get_home_personalized_books(
                 supplement_query = supplement_query.filter(~Book.id.in_(existing_ids))
             supplements = (
                 supplement_query
-                .order_by(Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
+                .order_by(
+                    Book.is_popular.desc(),
+                    Book.click_count.desc(),
+                    Book.review_count.desc(),
+                    Book.rating.desc(),
+                    Book.published_date.desc(),
+                    Book.id.desc(),
+                )
                 .limit(max(12, limit * 4) - len(candidate_books))
                 .all()
             )
             candidate_books.extend(supplements)
-    else:
-        candidate_books = (
-            db.query(Book)
-            .order_by(Book.is_popular.desc(), Book.rating.desc(), Book.review_count.desc(), Book.id.desc())
-            .limit(candidate_limit)
-            .all()
-        )
 
     # 최근 노출 도서와의 중복을 줄여 같은 책 반복 호출을 완화
     recent_ids = set(_get_recent_home_personalized_ids(cache_key))
@@ -1009,7 +1137,8 @@ def get_home_personalized_books(
 
     ai_message_seed = (
         "추천 페이지 상단 개인화 영역에 노출할 도서를 고르는 요청입니다. "
-        "사용자 독서 성향에 맞는 책을 우선하고, 비슷한 책만 반복되지 않게 4권을 선별해줘."
+        "사용자 독서 성향에 맞는 책을 우선하되, 최근 3개월 이내 인기도서/베스트셀러를 강하게 우선해 선별해줘. "
+        "가능하면 결과의 과반은 최신 인기 도서로 구성하고, 오래된 책만 반복해서 추천하지 마."
     )
     ai_result = AIFeatureService.recommend_books(
         message=ai_message_seed,
@@ -1030,6 +1159,7 @@ def get_home_personalized_books(
                 break
 
     selected_books = selected_books[:limit]
+    selected_books = _enforce_recent_popular_mix(selected_books, candidate_books, limit)
 
     # AI 결과가 최근 추천과 지나치게 겹치면 비중복 도서로 보정(토큰 추가 사용 없음)
     if recent_ids and selected_books:

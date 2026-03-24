@@ -605,6 +605,33 @@ class AIFeatureService:
         cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         return cleaned
 
+    @classmethod
+    def _strip_discussion_meta_leakage(cls, text: str) -> str:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return ""
+
+        blocked_patterns = [
+            r"\[사전 도서 분석 노트\].*?(?=(?:\n|$))",
+            r"\[근거 컨텍스트\].*?(?=(?:\n|$))",
+            r"\[페르소나 라우팅\].*?(?=(?:\n|$))",
+            r"근거 문맥에서는[^\.!?。\n]*[\.!?。]?",
+            r"페르소나[^\.!?。\n]*[\.!?。]?",
+            r"persona_[a-z_]+",
+            r"balanced_moderator",
+            r"critical_analyst",
+            r"beginner_guide",
+            r"practical_coach",
+            r"concise_summarizer",
+            r"empathetic_mate",
+        ]
+
+        for pattern in blocked_patterns:
+            cleaned = re.sub(pattern, " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        return cleaned
+
     @staticmethod
     def _split_to_sentences(text: str) -> List[str]:
         if not text:
@@ -1104,6 +1131,7 @@ class AIFeatureService:
         context_chunks: List[str],
     ) -> str:
         cleaned = cls._remove_repeated_discussion_tail(answer or "")
+        cleaned = cls._strip_discussion_meta_leakage(cleaned)
         cleaned = cls._strip_generic_disclaimer_sentences(cleaned)
         if question_case == "manipulative_relation" and cls._has_manipulative_meaning_denial(cleaned):
             cleaned = cls._build_case_aligned_fallback_answer(
@@ -1167,20 +1195,18 @@ class AIFeatureService:
             summary_source = summary_source[:240] + "..."
 
         base_note = (
-            f"[사전 도서 분석 노트]\n"
-            f"- 도서: {book.title} / 저자: {book.author or '저자 미상'}\n"
-            f"- 토론 주제: {topic or '일반 토론'}\n"
-            f"- 페르소나: {persona_name} ({persona_key})\n"
-            f"- 페르소나 지침: {persona_instruction}\n"
-            f"- 도서 맥락 요약: {summary_source or '기본 메타데이터 기반'}"
+            f"도서 정보: {book.title} / {book.author or '저자 미상'}\n"
+            f"토론 주제: {topic or '일반 토론'}\n"
+            f"핵심 맥락: {summary_source or '기본 메타데이터 기반'}\n"
+            f"답변 방향: {persona_instruction}"
         )
 
         service = cls._get_service()
         if service is None:
-            return base_note + "\n- 웹검색 분석: 서비스 비활성으로 생략"
+            return base_note + "\n추가 맥락: 웹 근거 분석은 현재 생략"
 
         if not include_web_context:
-            return base_note + "\n- 웹검색 분석: 비활성 설정으로 생략"
+            return base_note + "\n추가 맥락: 웹 근거 분석은 비활성 설정으로 생략"
 
         try:
             preflight_request = DiscussRequest(
@@ -1204,12 +1230,12 @@ class AIFeatureService:
                 analysis_text = analysis_text[:260] + "..."
             return (
                 f"{base_note}\n"
-                f"- 웹검색 사용: {'true' if web_used else 'false'}\n"
-                f"- 웹 근거 요약: {refs_text}\n"
-                f"- 사전 분석 결론: {analysis_text or '충분한 분석을 생성하지 못했습니다.'}"
+                f"참고 근거: {refs_text}\n"
+                f"사전 분석 요약: {analysis_text or '충분한 분석을 생성하지 못했습니다.'}\n"
+                f"웹 근거 활용 여부: {'있음' if web_used else '없음'}"
             )
         except Exception:
-            return base_note + "\n- 웹검색 분석: 요청 실패로 기본 노트만 사용"
+            return base_note + "\n추가 맥락: 웹 근거 분석은 요청 실패로 생략"
 
     @classmethod
     def start_discussion_session(
