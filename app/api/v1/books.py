@@ -25,42 +25,6 @@ import random
 from app.core.config import settings, curator_service
 from app.models.category import Category
 
-# AI curator 연동
-import sys
-from pathlib import Path
-
-# AI curator 경로 설정 및 import
-CURATOR_AI_AVAILABLE = False
-try:
-    # AI/curator 경로
-    backend_root = Path(__file__).resolve().parent.parent.parent.parent
-    ai_curator_path = backend_root.parent / "AI" / "curator"
-
-    print(f"🔍 AI Curator 경로: {ai_curator_path}")
-    print(f"🔍 경로 존재: {ai_curator_path.exists()}")
-
-    if ai_curator_path.exists():
-        sys.path.insert(0, str(ai_curator_path))
-
-        # .env 로드
-        from dotenv import load_dotenv
-
-        env_path = ai_curator_path / ".env"
-        load_dotenv(env_path)
-        print(f"📝 .env 로드: {env_path}")
-
-        from gemini_service import CuratorAIService
-
-        CURATOR_AI_AVAILABLE = True
-        print("✅ Curator AI 로드 성공")
-    else:
-        print(f"⚠️ AI Curator 경로를 찾을 수 없습니다: {ai_curator_path}")
-except Exception as e:
-    print(f"❌ Curator AI 로드 실패: {e}")
-    import traceback
-
-    traceback.print_exc()
-
 router = APIRouter()
 
 # 허용된 테마 목록

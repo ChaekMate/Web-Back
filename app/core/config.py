@@ -380,24 +380,10 @@ print(f"🔍 API PREFIX: {settings.API_V1_PREFIX}")
 curator_service = None
 
 try:
-    # AI 경로 확인
-    ai_path = Path(settings.AI_CURATOR_PATH)
-    print(f"🔍 AI Curator 경로: {ai_path}")
-    print(f"🔍 경로 존재: {ai_path.exists()}")
+    from app.services.ai.curator.gemini_service import CuratorAIService
 
-    if ai_path.exists():
-        # sys.path에 추가
-        if str(ai_path) not in sys.path:
-            sys.path.insert(0, str(ai_path))
-
-        # gemini_service 임포트
-        from gemini_service import CuratorAIService
-
-        curator_service = CuratorAIService()
-        print("✅ Curator AI 로드 성공")
-    else:
-        print(f"⚠️ AI Curator 경로를 찾을 수 없음: {ai_path}")
-        raise FileNotFoundError(f"AI Curator path not found: {ai_path}")
+    curator_service = CuratorAIService()
+    print("✅ Curator AI 로드 성공")
 
 except Exception as e:
     print(f"❌ Curator AI 로드 실패: {e}")

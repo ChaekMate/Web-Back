@@ -11,11 +11,9 @@ from __future__ import annotations
 import json
 import random
 import re
-import sys
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -29,13 +27,7 @@ from app.models.book import Book
 AI_UNIFIED_AVAILABLE = False
 
 try:
-    backend_root = Path(__file__).resolve().parent.parent.parent
-    project_root = backend_root.parent
-    ai_repo_path = project_root / "AI"
-    if ai_repo_path.exists() and str(ai_repo_path) not in sys.path:
-        sys.path.insert(0, str(ai_repo_path))
-
-    from unified import (  # type: ignore
+    from app.services.ai.unified import (
         BookCandidate,
         CompareRequest,
         CuratorCommentRequest,
