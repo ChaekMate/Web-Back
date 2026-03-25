@@ -380,7 +380,7 @@ print(f"🔍 API PREFIX: {settings.API_V1_PREFIX}")
 curator_service = None
 
 try:
-    from app.services.ai.curator.gemini_service import CuratorAIService
+    from app.services.ai import CuratorAIService
 
     curator_service = CuratorAIService()
     print("✅ Curator AI 로드 성공")

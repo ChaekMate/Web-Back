@@ -477,7 +477,29 @@ async def naver_callback(
         response_payload = user_data.get("response", {})
         email = response_payload.get("email")
         if not email:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email not provided by Naver")
+            naver_oauth_id = str(response_payload.get("id") or "").strip()
+            if not naver_oauth_id:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Naver user id not provided")
+
+            existing_oauth_user = (
+                db.query(User)
+                .filter(User.oauth_provider == "naver", User.oauth_id == naver_oauth_id)
+                .first()
+            )
+            if existing_oauth_user:
+                success_response = _successful_callback_response(user=existing_oauth_user, is_new_user=False)
+                record_security_event(action="naver_oauth_login_success", request=request, user=existing_oauth_user, status_code=200)
+                return success_response
+
+            fallback_name = response_payload.get("name") or response_payload.get("nickname") or f"naver_user_{naver_oauth_id}"
+            pending_token = _encode_social_complete_token("naver", naver_oauth_id, fallback_name)
+            return RedirectResponse(
+                url=(
+                    f"{settings.FRONTEND_URL}/social-complete.html?"
+                    f"provider=naver&pending_token={urllib.parse.quote(pending_token)}"
+                ),
+                status_code=status.HTTP_302_FOUND,
+            )
 
         nickname = response_payload.get("nickname") or email.split("@")[0]
         name = response_payload.get("name") or nickname

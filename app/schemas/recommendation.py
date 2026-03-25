@@ -24,6 +24,7 @@ class RecommendationRequest(BaseModel):
     )
 
     message: str = Field(..., min_length=1, max_length=1000, description="사용자 메시지")
+    book_count: Optional[int] = Field(default=None, ge=1, le=5, description="추천받고 싶은 도서 수 (기본 3, 최대 5)")
 
 
 class RecommendedBookResponse(BaseModel):

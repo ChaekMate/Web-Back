@@ -1,7 +1,7 @@
 """
 기능별 AI 라우팅 오케스트레이션 서비스.
 
-- 추천/비교/토론/큐레이터를 AI/unified 모듈로 호출
+- 추천/비교/토론/큐레이터를 app.services.ai 내부 모듈로 호출
 - 토론은 각 턴에서 Anthropic Web Search 사용 여부를 모델이 자동 판단
 - 외부 모델 실패 시 안전한 폴백 결과 제공
 """
@@ -25,9 +25,10 @@ from app.models.ai_discussion_session import AIDiscussionSession
 from app.models.book import Book
 
 AI_UNIFIED_AVAILABLE = False
+AI_UNIFIED_IMPORT_ERROR: Exception | None = None
 
 try:
-    from app.services.ai.unified import (
+    from app.services.ai import (
         BookCandidate,
         CompareRequest,
         CuratorCommentRequest,
@@ -37,8 +38,10 @@ try:
     )
 
     AI_UNIFIED_AVAILABLE = True
-except Exception:
+except Exception as exc:
+    AI_UNIFIED_IMPORT_ERROR = exc
     AI_UNIFIED_AVAILABLE = False
+    print(f"❌ 내부 AI 모듈 import 실패: {exc}")
 
 
 class AIFeatureService:
@@ -432,6 +435,7 @@ class AIFeatureService:
         topic: str,
         user_message: str,
         context_chunks: List[str],
+        recent_dialogue: str = "",
         use_web_search: bool = False,
         web_search_max_uses: int = 1,
         preset_persona_id: Optional[str] = None,
@@ -461,36 +465,25 @@ class AIFeatureService:
                 "web_search_reference_count": 0,
             }
 
-        guided_message = cls._build_guided_discussion_message(
-            raw_message=user_message,
-            current_question=current_question,
-            question_case=question_case,
-            persona_id=persona_id,
-            persona_name=persona_name,
-            persona_locked=locked,
-        )
-
         request = DiscussRequest(
             topic=topic,
-            user_message=guided_message,
+            user_message=current_question,
+            recent_dialogue=recent_dialogue,
+            current_question=current_question,
+            question_case=question_case,
+            persona_name=persona_name,
+            persona_instruction=cls._build_discussion_persona_instruction(persona_id),
             context_chunks=context_chunks[:6],
             use_web_search=use_web_search,
             web_search_max_uses=web_search_max_uses,
         )
         result = service.discuss(request)
         meta = service.get_last_call_meta("discuss")
-        normalized_answer = cls._postprocess_discussion_answer_with_case(
-            answer=result.answer,
-            current_question=current_question,
-            topic=topic,
-            question_case=question_case,
-            context_chunks=context_chunks,
-        )
         normalized_refs = cls._normalize_discussion_references(result.references, context_chunks)
 
         return {
             "stance": result.stance,
-            "answer": normalized_answer,
+            "answer": result.answer,
             "references": normalized_refs,
             "provider": meta.get("provider", "fallback"),
             "model": meta.get("model", "rule-based"),
@@ -615,7 +608,15 @@ class AIFeatureService:
             r"\[사전 도서 분석 노트\].*?(?=(?:\n|$))",
             r"\[근거 컨텍스트\].*?(?=(?:\n|$))",
             r"\[페르소나 라우팅\].*?(?=(?:\n|$))",
+            r"질문하신[^\.!?。\n]*관점에서 보면[^\.!?。\n]*[\.!?。]?",
             r"근거 문맥에서는[^\.!?。\n]*[\.!?。]?",
+            r"라는 흐름이 보입니다[^\.!?。\n]*[\.!?。]?",
+            r"원하시면 다음 답변에서[^\.!?。\n]*[\.!?。]?",
+            r"참고 근거[:：][^\.!?。\n]*[\.!?。]?",
+            r"사전 분석 요약[:：][^\.!?。\n]*[\.!?。]?",
+            r"웹 근거 활용 여부[:：][^\.!?。\n]*[\.!?。]?",
+            r"질문 의도에 직접 답하고[^\.!?。\n]*[\.!?。]?",
+            r"중립적이고 자연스러운 말투[^\.!?。\n]*[\.!?。]?",
             r"페르소나[^\.!?。\n]*[\.!?。]?",
             r"persona_[a-z_]+",
             r"balanced_moderator",
@@ -671,13 +672,15 @@ class AIFeatureService:
             return "age_suitability"
         if any(token in normalized for token in ["난이도", "어려", "쉬운", "입문", "초보"]):
             return "difficulty_level"
-        if any(token in normalized for token in ["요약", "줄거리", "핵심정리", "한줄", "간단히정리"]):
+        if any(token in normalized for token in ["요약", "줄거리", "핵심정리", "한줄", "간단히정리", "핵심내용", "쉽게설명"]):
             return "summary"
-        if any(token in normalized for token in ["핵심포인트", "중요포인트", "핵심키워드", "포인트"]):
+        if any(token in normalized for token in ["핵심포인트", "중요포인트", "핵심키워드", "포인트", "중요하게말", "가장중요", "눈여겨"]):
             return "key_points"
-        if any(token in normalized for token in ["해석", "의미", "상징", "메시지", "어떻게봐"]):
+        if any(token in normalized for token in ["라고생각", "내생각", "같아", "같아요", "거든", "라고봐", "라고느껴"]):
+            return "opinion_statement"
+        if any(token in normalized for token in ["해석", "의미", "상징", "메시지", "어떻게봐", "생각해볼", "생각해볼만"]):
             return "interpretation"
-        if any(token in normalized for token in ["의도", "왜썼", "목적", "저자생각"]):
+        if any(token in normalized for token in ["의도", "왜썼", "목적", "저자생각", "저자가", "말하려"]):
             return "author_intent"
         if any(token in normalized for token in ["장점", "단점", "주의점", "한계", "아쉬운점"]):
             return "pros_cons"
@@ -708,6 +711,7 @@ class AIFeatureService:
             "difficulty_level": "독자 수준(입문/중급/심화)을 명시하고 이유를 2문장으로 설명할 것",
             "summary": "핵심 요약을 먼저 말하고, 세부 포인트는 최대 2개만 제시할 것",
             "key_points": "핵심 포인트 3개를 번호 없이 간결하게 제시할 것",
+            "opinion_statement": "사용자 의견에 먼저 반응하고, 왜 그렇게 느낄 수 있는지 인정한 뒤 책의 관점을 연결할 것",
             "interpretation": "해석 관점을 1개로 좁히고, 근거 문장을 연결해 설명할 것",
             "author_intent": "저자 의도를 단정하지 말고 본문 근거 기반으로 추론해 제시할 것",
             "pros_cons": "장점 2개와 주의/한계 1개를 균형 있게 제시할 것",
@@ -732,6 +736,7 @@ class AIFeatureService:
             "difficulty_level": ["입문자가 읽기 어려워?", "난이도가 어느 정도야?"],
             "summary": ["핵심만 짧게 요약해줘", "줄거리 3줄로 정리해줘"],
             "key_points": ["중요 포인트만 알려줘", "핵심 키워드 3개만 뽑아줘"],
+            "opinion_statement": ["나는 이 책 주장에 완전히 동의하진 않아", "나는 오히려 성공한 사람이 더 행복하다고 생각해"],
             "interpretation": ["이 장면은 어떻게 해석하는 게 맞아?", "메시지를 한 문장으로 보면 뭐야?"],
             "author_intent": ["저자는 왜 이렇게 썼을까?", "이 부분의 의도가 뭐라고 봐?"],
             "pros_cons": ["장점이랑 단점 같이 알려줘", "읽기 전에 주의할 점 있어?"],
@@ -758,25 +763,17 @@ class AIFeatureService:
         persona_locked: bool,
     ) -> str:
         instruction = cls._build_discussion_case_instruction(question_case)
-        examples = cls._build_discussion_case_examples(question_case)
         persona_instruction = cls._build_discussion_persona_instruction(persona_id)
-        guide_block = (
-            "[페르소나 라우팅]\n"
-            f"- persona_id: {persona_id}\n"
-            f"- persona_name: {persona_name}\n"
-            f"- persona_locked: {str(persona_locked).lower()}\n"
-            f"- persona_rule: {persona_instruction}\n\n"
-            "[질문 유형]\n"
-            f"{question_case}\n\n"
-            "[응답 규칙]\n"
-            f"- {instruction}\n"
-            f"- 페르소나 규칙: {persona_instruction}\n"
-            "- 질문과 직접 관련 없는 일반론/상투적 안전문구는 쓰지 말 것\n"
-            "[유형 예시]\n"
-            f"- {examples[0]}\n"
-            f"- {examples[1]}\n"
-        )
-        return f"{guide_block}\n{raw_message}".strip()
+        guide_lines = [
+            "아래 추가 지시는 답변에 드러내지 말고 내부적으로만 반영하세요.",
+            f"현재 질문 유형은 '{question_case}'입니다.",
+            instruction,
+            f"답변 톤은 '{persona_name}' 스타일로 유지하세요.",
+            persona_instruction,
+            "질문과 직접 관련 없는 일반론, 메타 설명, 내부 규칙 설명은 쓰지 마세요.",
+            "사용자에게는 바로 답변만 자연스럽게 전달하세요.",
+        ]
+        return f"{raw_message}\n\n" + "\n".join(guide_lines)
 
     @classmethod
     def _is_generic_disclaimer_sentence(cls, sentence: str) -> bool:
@@ -912,6 +909,7 @@ class AIFeatureService:
             "difficulty_level": ["난이도", "입문", "초보", "중급", "심화", "어렵", "쉽"],
             "summary": ["요약", "핵심", "정리"],
             "key_points": ["핵심", "포인트", "기준"],
+            "opinion_statement": ["그럴수", "그렇게볼", "현실", "다만", "행복", "성공"],
             "interpretation": ["해석", "의미", "관점", "메시지"],
             "author_intent": ["의도", "목적", "저자"],
             "pros_cons": ["장점", "주의", "한계", "단점"],
@@ -958,6 +956,20 @@ class AIFeatureService:
         question = cls._extract_current_discussion_question(current_question)
         quoted_terms = re.findall(r"[\"'“”‘’]([^\"'“”‘’]{2,40})[\"'“”‘’]", question or "")
         focus_term = quoted_terms[0].strip() if quoted_terms else ""
+        evidence = " ".join(str(chunk or "").strip() for chunk in context_chunks[:2] if str(chunk or "").strip())
+        evidence = re.sub(r"\[(사전 도서 분석 노트|근거 컨텍스트|페르소나 라우팅)\]\s*", "", evidence)
+        evidence = re.sub(r"(도서 정보|토론 주제|핵심 맥락|답변 방향|페르소나|페르소나 지침|참고 근거|사전 분석 요약|웹 근거 활용 여부)\s*:\s*", "", evidence)
+        evidence = re.sub(r"\([^)]*balanced_moderator[^)]*\)", "", evidence)
+        evidence = re.sub(r"[^\.!?。\n]*를 바탕으로 진행하는 토론입니다[\.!?。]?", " ", evidence)
+        evidence = re.sub(r"이번 대화에서는[^\n]*", " ", evidence)
+        evidence = re.sub(r"참고 배경은[^\n]*", " ", evidence)
+        evidence = re.sub(r"답변은[^\n]*방향으로 정리합니다[\.!?。]?", " ", evidence)
+        evidence = re.sub(r"질문 의도에 직접 답하고[^\n]*", " ", evidence)
+        evidence = re.sub(r"중립적이고 자연스러운 말투[^\n]*", " ", evidence)
+        evidence = re.sub(r"\s+", " ", evidence).strip(" -\n\t")
+        evidence = evidence[:160].rstrip() + "..." if len(evidence) > 160 else evidence
+        topic_label = "이 책"
+        key_term = focus_term or "핵심 개념"
 
         if question_case == "manipulative_relation":
             return (
@@ -972,29 +984,35 @@ class AIFeatureService:
                 "그 부분을 기준으로 핵심 뜻, 왜 헷갈리는지, 어떻게 읽으면 되는지 3줄로 정리해드릴게요."
             )
         if question_case == "interpretation":
-            target = focus_term or "해당 표현"
+            target = key_term
             return (
-                f"여기서 '{target}'는 단순히 상대를 조종하라는 뜻이라기보다, 관계의 주도권을 잃지 말라는 경고에 가깝습니다.\n"
-                "즉 내가 먼저 기준을 세우고, 일방적으로 끌려가지 않는 균형을 만들라는 의미로 읽는 편이 안전합니다.\n"
-                "실전에서는 상대를 이용하기보다 경계와 상호 존중을 분명히 하는 방식으로 적용하는 게 핵심입니다."
+                f"여기서 '{target}'는 낱말 하나로 보기보다 이 책 전체 맥락 안에서 읽는 편이 정확합니다.\n"
+                f"특히 '{evidence or '책 전반에서 반복되는 문제의식'}'을 보면, 이 표현은 저자의 핵심 관점을 압축해 보여주는 장치에 가깝습니다.\n"
+                "그래서 단순 정의보다, 이 표현이 독자에게 어떤 질문을 남기는지까지 같이 생각해보는 게 좋습니다."
             )
         if question_case == "author_intent":
             return (
-                "저자는 관계에서 감정 반응만으로 움직이면 쉽게 소모된다는 점을 강조하려는 것으로 보입니다.\n"
-                "그래서 즉흥 반응 대신 기준 중심으로 판단하라는 메시지를 반복해 전달합니다.\n"
-                "결국 의도는 관계를 끊으라는 게 아니라, 주도권을 지키며 건강하게 유지하라는 쪽에 가깝습니다."
+                "저자는 이 책을 통해 독자가 단순히 내용을 이해하는 데서 멈추지 않고, 자기 기준으로 다시 생각해보게 하려는 것으로 보입니다.\n"
+                "책 전체 흐름을 보면 결론을 밀어붙이기보다, 중요한 문제의식을 계속 환기하는 쪽에 가깝습니다.\n"
+                "즉 저자의 핵심 의도는 정답 제시보다는, 무엇을 붙잡고 읽어야 하는지 독자 스스로 선별하게 만드는 데 있습니다."
             )
         if question_case == "key_points":
             return (
-                "핵심 포인트는 세 가지입니다: 기준을 먼저 세우기, 감정 반응을 늦추기, 경계를 분명히 하기.\n"
-                "이 세 가지가 갖춰지면 관계에서 일방적으로 끌려갈 가능성이 줄어듭니다.\n"
-                "결론적으로 책의 메시지는 상대 통제가 아니라 자기 기준 회복에 더 가깝습니다."
+                "이 책에서 눈여겨볼 지점은 크게 세 가지입니다.\n"
+                "첫째는 저자가 반복해서 붙드는 핵심 문제의식이고, 둘째는 그것을 뒷받침하는 장면이나 설명입니다.\n"
+                "셋째는 그 메시지가 결국 독자에게 어떤 판단이나 태도 변화를 요구하는지입니다."
+            )
+        if question_case == "opinion_statement":
+            return (
+                "그렇게 느낄 수 있어요. 현실에서는 성공한 사람이 더 안정적이고 만족스러워 보이는 경우가 많으니까요.\n"
+                "다만 이 책은 행복을 성과의 결과라기보다, 삶을 받아들이고 해석하는 태도와 기준의 문제로 더 가깝게 봅니다.\n"
+                "그래서 성공이 곧 행복인지보다, 성공이 없어도 삶을 지탱하는 기준이 무엇인지까지 같이 묻는 책으로 읽는 편이 더 자연스럽습니다."
             )
         if question_case == "criticism":
             return (
-                "비판적으로 보면, 관계를 전략으로만 보면 인간적인 신뢰가 약해질 위험이 있습니다.\n"
-                "특히 모든 관계를 이익 관점으로 해석하면 과도한 경계심으로 이어질 수 있습니다.\n"
-                "그래서 원칙은 참고하되 공감과 상호성 기준을 함께 두는 보완이 필요합니다."
+                "비판적으로 보면 이 책의 장점은 분명하지만, 설명이 다소 단정적으로 느껴질 수 있는 지점도 있습니다.\n"
+                f"특히 '{evidence or '강하게 반복되는 주장'}' 같은 부분은 독자에 따라 다른 해석 가능성을 충분히 열어두지 못한다고 볼 수도 있습니다.\n"
+                "그래서 읽을 때는 저자의 관점을 그대로 수용하기보다, 내 경험과 어디서 맞고 어긋나는지 같이 비교해보는 게 좋습니다."
             )
         if question_case == "age_suitability":
             min_age = cls._infer_min_age_label_from_context(topic, context_chunks)
@@ -1011,58 +1029,58 @@ class AIFeatureService:
             )
         if question_case == "summary":
             return (
-                "핵심만 요약하면, 이 책은 관계/선택 상황에서 흔들리지 않는 기준을 세우는 데 초점을 둡니다.\n"
-                "주요 메시지는 감정 반응보다 판단 기준을 먼저 정리하라는 점입니다.\n"
-                "마지막으로 그 기준을 일상 장면에 적용해보게 만드는 구조입니다."
+                "처음 읽는 사람 기준으로 요약하면, 이 책은 한 가지 주장만 반복하는 책이라기보다 독자가 스스로 판단 기준을 세우게 만드는 책에 가깝습니다.\n"
+                "특히 본문에서 반복해서 강조되는 문제의식이 이 책의 중심 메시지를 가장 잘 보여줍니다.\n"
+                "그래서 읽을 때는 정보만 받아들이기보다, 저자가 왜 이 지점을 계속 강조하는지 같이 따라가는 게 중요합니다."
             )
         if question_case == "comparison":
             return (
-                "두 관점 모두 의미가 있지만, 지금 질문 기준에서는 적용 가능성이 높은 쪽이 더 유리합니다.\n"
-                "공통점은 관계를 유지하려는 목적이고, 차이는 접근 방식의 온도와 속도입니다.\n"
-                "당장 실천이 필요하면 부담이 적은 쪽부터 시작하는 선택을 추천합니다."
+                "이 책을 비교해서 읽으면 공통적으로 붙드는 문제의식과, 표현 방식의 차이가 함께 보입니다.\n"
+                "공통점은 독자에게 어떤 기준을 세우게 한다는 점이고, 차이는 그 기준을 설명하는 사례와 강조점에 있습니다.\n"
+                "그래서 두 관점 중 무엇이 더 맞는지보다, 내 상황에 더 직접 연결되는 쪽이 어디인지 보는 게 더 중요합니다."
             )
         if question_case == "preference":
             return cls._build_preference_clarification_answer()
         if question_case == "practical_application":
             return (
-                "오늘 바로 적용한다면, 먼저 관계에서 반복되는 한 장면을 1개만 기록해보세요.\n"
-                "그다음 그 장면에서 내가 지키고 싶은 기준 1개를 정하고, 다음 대화에만 적용해보면 됩니다.\n"
-                "실행이 끝난 뒤 결과를 짧게 점검하면 책의 메시지가 훨씬 선명해집니다."
+                "이 책을 내 일상에 적용하려면 먼저 책에서 가장 마음에 남은 기준이나 문장을 하나만 고르는 게 좋습니다.\n"
+                "그다음 오늘 혹은 이번 주에 그 기준을 실제로 써볼 장면을 하나 정해 작게 적용해보세요.\n"
+                "이 과정을 거치면 책의 내용이 추상적인 주장보다 실제 선택 기준으로 남기 쉬워집니다."
             )
         if question_case == "reading_order":
             return (
-                "읽는 순서는 1) 핵심 주장 파악 2) 사례 확인 3) 내 상황 적용 순으로 추천합니다.\n"
-                "처음에는 전체 흐름만 빠르게 보고, 두 번째 읽기에서 중요한 문장을 체크하세요.\n"
-                "마지막에 체크한 문장 중 실제로 써볼 수 있는 것만 남기면 훨씬 효율적입니다."
+                "이 책은 먼저 전체 흐름을 가볍게 잡고, 그다음 반복해서 나오는 핵심 문장을 체크하는 순서로 읽는 게 좋습니다.\n"
+                "두 번째 읽기에서는 저자가 중요하게 다루는 사례나 장면을 중심으로 다시 보면 구조가 더 잘 보입니다.\n"
+                "마지막에는 남은 문장 중 내 상황과 가장 직접 연결되는 부분만 추려보면 훨씬 또렷해집니다."
             )
         if question_case == "pros_cons":
             return (
-                "장점은 현실 장면에 바로 적용 가능한 기준을 제공한다는 점입니다.\n"
-                "또 다른 장점은 감정 소모를 줄이면서 관계를 오래 유지하도록 돕는 구조입니다.\n"
-                "주의할 점은 모든 관계에 같은 강도로 적용하면 오히려 거리감이 생길 수 있다는 부분입니다."
+                "장점은 이 책이 독자가 붙잡아야 할 핵심 문제를 비교적 선명하게 드러낸다는 점입니다.\n"
+                f"또 다른 장점은 '{evidence or '구체적인 장면과 설명'}'처럼 생각을 이어갈 실마리를 준다는 데 있습니다.\n"
+                "다만 설명이 압축적인 편이라면, 배경 맥락을 모르는 독자에게는 다소 추상적으로 느껴질 수 있다는 점은 주의할 필요가 있습니다."
             )
         if question_case == "emotional_support":
             return (
-                "지금처럼 마음이 무거울 때는 정답을 찾기보다, 나를 덜 소모시키는 읽기 방식이 먼저예요.\n"
-                "한 번에 많이 읽기보다 10분씩 끊어 읽고, 공감되는 문장만 표시해도 충분합니다.\n"
-                "원하시면 다음 답변에서 지금 감정에 맞는 읽기 순서를 더 구체적으로 맞춰드릴게요."
+                "지금처럼 마음이 지쳐 있을 때는 책을 완벽히 이해하려 하기보다, 지금 나에게 바로 닿는 문장 하나를 찾는 읽기가 더 도움이 됩니다.\n"
+                "이 책도 전체를 한 번에 소화하기보다, 마음이 멈추는 대목부터 천천히 따라가면 훨씬 덜 부담스럽습니다.\n"
+                "공감되는 문장을 표시해두고 나중에 다시 보는 방식만으로도 읽기의 밀도가 꽤 달라질 수 있습니다."
             )
         if question_case == "relation_theme":
             return (
-                "관계 맥락에서는 상대를 바꾸려 하기보다, 내가 지킬 대화 기준을 먼저 정하는 게 효과적입니다.\n"
-                "예를 들어 감정이 올라올 때 바로 결론내리지 않고 질문 한 번 더 하는 습관이 도움이 됩니다.\n"
-                "이 책도 결국 관계를 끊는 기술보다, 소모를 줄이며 유지하는 기술에 가깝습니다."
+                "이 책을 관계 맥락에서 읽으면, 상대를 바꾸는 법보다 내가 어떤 기준으로 반응할지를 점검하게 됩니다.\n"
+                "그래서 읽고 나면 상대의 말보다 내 해석과 태도를 먼저 돌아보게 되는 지점이 생깁니다.\n"
+                "관계에 적용할 때는 결론을 급히 내리기보다, 어떤 장면에서 이 책의 기준이 실제로 유효한지 살펴보는 게 좋습니다."
             )
         if question_case == "definition":
             return (
-                "질문하신 개념은 한마디로 '상황에서 흔들리지 않게 선택 기준을 세우는 능력'에 가깝습니다.\n"
-                "쉽게 말해 감정이 흔들려도 무엇을 우선할지 정해두는 프레임이라고 보면 됩니다.\n"
-                "예를 들면 관계 갈등에서 즉답 대신 확인 질문을 먼저 하는 방식이 여기에 해당합니다."
+                f"여기서 말하는 '{key_term}'은 한 문장으로 정리하면 이 책의 핵심 메시지를 붙잡기 위한 해석의 축에 가깝습니다.\n"
+                f"쉽게 말해 '{key_term}'을 기준으로 다른 장면과 설명을 다시 읽어보면 저자가 무엇을 강조하는지 더 또렷하게 보입니다.\n"
+                "그래서 이 표현은 단순 용어 설명보다, 책 전체를 읽는 관점을 잡아주는 열쇠처럼 이해하면 좋습니다."
             )
         return (
-            "질문 의도를 기준으로 보면, 핵심은 단정적인 결론보다 적용 기준을 분명히 잡는 데 있습니다.\n"
-            "지금 맥락에서는 장면과 근거를 연결해 읽는 방식이 가장 정확합니다.\n"
-            "원하시면 다음 답변에서 질문 포인트를 하나로 좁혀 더 구체적으로 답해드릴게요."
+            "이 질문에서 중요한 건 단정적인 결론보다 내 상황에 맞는 기준을 세우는 일입니다.\n"
+            "책의 장면과 근거를 함께 보면 답을 더 현실적으로 가져갈 수 있습니다.\n"
+            "그래서 먼저 무엇이 가장 마음에 남았는지 짚어보는 것부터 시작하면 좋습니다."
         )
 
     @classmethod
@@ -1071,9 +1089,9 @@ class AIFeatureService:
         query_tokens = cls._extract_query_tokens(question)
         point = query_tokens[0] if query_tokens else (topic or "핵심 포인트")
         templates = [
-            f"질문하신 '{point}' 관점에서 보면, 핵심은 주장보다 적용 기준을 분명히 잡는 데 있습니다.",
-            "지금 맥락에서는 단정적인 결론보다 장면과 근거를 연결해 읽는 방식이 더 정확합니다.",
-            "원하시면 다음 답변에서 이 부분을 사례 중심으로 더 구체화해드릴게요.",
+            f"'{point}'을 떠올리면 먼저 내 상황에서 어떤 기준을 세울지부터 정리해보는 게 좋습니다.",
+            "이 책은 단정적인 결론보다 장면과 근거를 연결해 스스로 판단하게 만드는 쪽에 가깝습니다.",
+            "같은 질문도 내 상황에 맞춰 한 번 더 좁혀 보면 답이 훨씬 선명해집니다.",
         ]
         return templates
 
@@ -1195,10 +1213,8 @@ class AIFeatureService:
             summary_source = summary_source[:240] + "..."
 
         base_note = (
-            f"도서 정보: {book.title} / {book.author or '저자 미상'}\n"
-            f"토론 주제: {topic or '일반 토론'}\n"
-            f"핵심 맥락: {summary_source or '기본 메타데이터 기반'}\n"
-            f"답변 방향: {persona_instruction}"
+            "[사전 도서 분석 노트]\n"
+            f"핵심 맥락: {summary_source or '기본 메타데이터 기반'}"
         )
 
         service = cls._get_service()
@@ -1360,30 +1376,25 @@ class AIFeatureService:
         )
         if requested_persona_id and requested_persona_id != str(session.get("preset_persona_id") or ""):
             session["preset_persona_id"] = requested_persona_id
-        short_history = session.get("history", [])[-4:]
-        history_text = "\n".join(
-            [
-                f"사용자: {turn.get('user', '')}\nAI: {turn.get('assistant', '')}"
-                for turn in short_history
-            ]
-        ).strip()
-
-        composed_message = user_message
-        if history_text:
-            composed_message = (
-                "[이전 대화 요약]\n"
-                f"{history_text}\n\n"
-                "[현재 사용자 메시지]\n"
-                f"{user_message}"
-            )
+        augmented_context_chunks = list(context_chunks)
 
         if include_web_context and "anthropic:web_search" not in (session.get("context_sources") or []):
             session.setdefault("context_sources", []).append("anthropic:web_search")
 
+        recent_turns = session.get("history", [])[-2:]
+        recent_dialogue = "\n".join(
+            [
+                f"사용자: {turn.get('user', '')}\nAI: {turn.get('assistant', '')}"
+                for turn in recent_turns
+                if turn.get("user") or turn.get("assistant")
+            ]
+        ).strip()
+
         answer = cls.discuss_book(
             topic=resolved_topic,
-            user_message=composed_message,
-            context_chunks=context_chunks,
+            user_message=user_message,
+            context_chunks=augmented_context_chunks,
+            recent_dialogue=recent_dialogue,
             use_web_search=include_web_context,
             web_search_max_uses=cls._discussion_web_search_max_uses,
             preset_persona_id=preset_persona_id,
@@ -1402,7 +1413,7 @@ class AIFeatureService:
 
         answer["discussion_id"] = discussion_id
         answer["context_sources"] = list(session.get("context_sources") or [])
-        answer["context_chunk_count"] = len(context_chunks)
+        answer["context_chunk_count"] = len(augmented_context_chunks)
         answer["used_cached_context"] = True
         return answer
 

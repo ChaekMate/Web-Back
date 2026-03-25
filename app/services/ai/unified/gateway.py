@@ -138,6 +138,17 @@ class BaseJsonGateway:
     ) -> Optional[Dict[str, Any]]:
         raise NotImplementedError
 
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 700,
+        use_web_search: bool = False,
+        web_search_max_uses: int = 1,
+    ) -> Optional[str]:
+        return None
+
     def _reset_last_error(self) -> None:
         self.last_error_code = ""
         self.last_error_message = ""
@@ -475,14 +486,136 @@ class ClaudeGateway(BaseJsonGateway):
                     self._set_last_error("invalid_json_response", "Claude response was not valid JSON")
                 except Exception as exc:
                     self._set_last_error(self.classify_exception(exc), str(exc))
-                    if should_use_web_search and any(
+                    tool_issue = should_use_web_search and any(
                         marker in str(exc).lower()
                         for marker in ["tool", "tools", "web_search", "unexpected keyword"]
-                    ):
+                    )
+                    if tool_issue:
                         if tool_type_index < (len(web_search_tool_types) - 1):
                             tool_type_index += 1
                         else:
                             should_use_web_search = False
+                        if attempt < self.max_retries:
+                            time.sleep(0.7 * (attempt + 1))
+                        continue
+                    if self.last_error_code == "model_error":
+                        break
+
+                if attempt < self.max_retries:
+                    time.sleep(0.7 * (attempt + 1))
+
+        return None
+
+    def generate_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.4,
+        max_output_tokens: int = 700,
+        use_web_search: bool = False,
+        web_search_max_uses: int = 1,
+    ) -> Optional[str]:
+        self._reset_last_error()
+        if not self.enabled or not self.client:
+            self._set_last_error("gateway_disabled", "Claude gateway is disabled")
+            return None
+
+        should_use_web_search = bool(use_web_search)
+        search_limit = max(1, min(int(web_search_max_uses or 1), 5))
+        web_search_tool_types = ["web_search_20260209", "web_search_20250305"]
+        tool_type_index = 0
+        model_candidates = [
+            self.model_name,
+            "claude-3-5-haiku-latest",
+            "claude-3-5-haiku-20241022",
+            "claude-3-haiku-20240307",
+        ]
+        deduped_models = []
+        for candidate in model_candidates:
+            if not candidate:
+                continue
+            if candidate in deduped_models:
+                continue
+            deduped_models.append(candidate)
+
+        for model_name in deduped_models:
+            for attempt in range(self.max_retries + 1):
+                try:
+                    request_kwargs = {
+                        "model": model_name,
+                        "max_tokens": max_output_tokens,
+                        "temperature": temperature,
+                        "system": system_prompt,
+                        "messages": [{"role": "user", "content": user_prompt}],
+                    }
+                    if should_use_web_search:
+                        request_kwargs["tools"] = [
+                            {
+                                "type": web_search_tool_types[tool_type_index],
+                                "name": "web_search",
+                                "max_uses": search_limit,
+                            }
+                        ]
+                        request_kwargs["tool_choice"] = {"type": "auto"}
+
+                    response = self.client.messages.create(**request_kwargs)
+                    text_parts = []
+                    web_refs: List[str] = []
+                    for block in (response.content or []):
+                        block_type = str(getattr(block, "type", "") or "")
+                        if block_type == "web_search_result":
+                            title = str(getattr(block, "title", "") or "")
+                            url = str(getattr(block, "url", "") or "")
+                            entry = self.normalize_reference_entry(title, url)
+                            if entry:
+                                web_refs.append(entry)
+                        elif block_type == "web_search_tool_result":
+                            block_content = getattr(block, "content", None)
+                            if isinstance(block_content, (list, tuple)):
+                                for item in block_content:
+                                    item_type = str(getattr(item, "type", "") or "")
+                                    if item_type != "web_search_result":
+                                        continue
+                                    title = str(getattr(item, "title", "") or "")
+                                    url = str(getattr(item, "url", "") or "")
+                                    entry = self.normalize_reference_entry(title, url)
+                                    if entry:
+                                        web_refs.append(entry)
+                        maybe_text = getattr(block, "text", None)
+                        if maybe_text:
+                            text_parts.append(maybe_text)
+
+                    deduped_refs: List[str] = []
+                    seen_refs = set()
+                    for ref in web_refs:
+                        key = ref.lower()
+                        if key in seen_refs:
+                            continue
+                        seen_refs.add(key)
+                        deduped_refs.append(ref)
+                    self.last_web_search_references = deduped_refs[:8]
+                    self.last_web_search_used = bool(self.last_web_search_references)
+
+                    combined = "\n".join(text_parts).strip()
+                    if combined:
+                        self.model_name = model_name
+                        self._set_last_error("")
+                        return combined
+                    self._set_last_error("empty_response", "Claude returned empty text response")
+                except Exception as exc:
+                    self._set_last_error(self.classify_exception(exc), str(exc))
+                    tool_issue = should_use_web_search and any(
+                        marker in str(exc).lower()
+                        for marker in ["tool", "tools", "web_search", "unexpected keyword"]
+                    )
+                    if tool_issue:
+                        if tool_type_index < (len(web_search_tool_types) - 1):
+                            tool_type_index += 1
+                        else:
+                            should_use_web_search = False
+                        if attempt < self.max_retries:
+                            time.sleep(0.7 * (attempt + 1))
+                        continue
                     if self.last_error_code == "model_error":
                         break
 

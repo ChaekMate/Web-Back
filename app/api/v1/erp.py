@@ -16,17 +16,26 @@ from app.models.admin_memo_comment import AdminMemoComment
 from app.models.beta_access_code import BetaAccessCode
 from app.models.beta_survey import BetaSurvey
 from app.models.book import Book
+from app.models.book_review import BookReview
+from app.models.book_review_comment import BookReviewComment
+from app.models.book_review_helpful_vote import BookReviewHelpfulVote
+from app.models.content_report import ContentReport
 from app.models.inquiry import Inquiry, InquiryStatus
+from app.models.mypage_profile import MyPageProfile
 from app.models.mypage_setting import MyPageSetting
+from app.models.notification import Notification
+from app.models.recommendation_failure_case import RecommendationFailureCase
 from app.models.recommendation_history import RecommendationHistory
 from app.models.book import Book
 from app.models.sentence_comment import SentenceComment
 from app.models.sentence_post import SentencePost
 from app.models.sentence_user_action import SentenceUserAction
 from app.models.user import User
+from app.models.user_follow import UserFollow
 from app.models.user_personalization_consent import UserPersonalizationConsent
 from app.models.user_phone_number import UserPhoneNumber
 from app.models.user_taste_profile import UserTasteProfile
+from app.models.wishlist import Wishlist
 
 router = APIRouter(prefix="/api/v1/admin/erp", tags=["erp"])
 
@@ -1436,6 +1445,74 @@ def get_erp_user_detail(
             }
             for row in beta_surveys
         ],
+    }
+
+
+@router.delete("/users/{user_id}")
+def delete_erp_user(
+    user_id: int,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="사용자를 찾을 수 없습니다.")
+
+    current_admin_email = (current_user.email or "").strip().lower()
+    target_email = (user.email or "").strip().lower()
+
+    if int(current_user.id) == int(user.id):
+        raise HTTPException(status_code=400, detail="현재 로그인한 관리자 계정은 삭제할 수 없습니다.")
+
+    if target_email in SUPER_ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="최상위 관리자 계정은 삭제할 수 없습니다.")
+
+    if user.is_admin and current_admin_email not in SUPER_ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="다른 관리자 계정 삭제는 최상위 관리자만 가능합니다.")
+
+    deleted_beta_access_codes = (
+        db.query(BetaAccessCode)
+        .filter(BetaAccessCode.assigned_user_id == user_id)
+        .count()
+    )
+
+    try:
+        db.query(BetaAccessCode).filter(BetaAccessCode.assigned_user_id == user_id).delete(synchronize_session=False)
+        db.query(RecommendationFailureCase).filter(RecommendationFailureCase.user_id == user_id).delete(synchronize_session=False)
+        db.query(RecommendationHistory).filter(RecommendationHistory.user_id == user_id).delete(synchronize_session=False)
+        db.query(AIDiscussionSession).filter(AIDiscussionSession.user_id == user_id).delete(synchronize_session=False)
+        db.query(BetaSurvey).filter(BetaSurvey.user_id == user_id).delete(synchronize_session=False)
+        db.query(Inquiry).filter(Inquiry.user_id == user_id).delete(synchronize_session=False)
+        db.query(BookReviewHelpfulVote).filter(BookReviewHelpfulVote.user_id == user_id).delete(synchronize_session=False)
+        db.query(BookReviewComment).filter(BookReviewComment.user_id == user_id).delete(synchronize_session=False)
+        db.query(BookReview).filter(BookReview.user_id == user_id).delete(synchronize_session=False)
+        db.query(SentenceUserAction).filter(SentenceUserAction.user_id == user_id).delete(synchronize_session=False)
+        db.query(SentenceComment).filter(SentenceComment.user_id == user_id).delete(synchronize_session=False)
+        db.query(SentencePost).filter(SentencePost.user_id == user_id).delete(synchronize_session=False)
+        db.query(Wishlist).filter(Wishlist.user_id == user_id).delete(synchronize_session=False)
+        db.query(ContentReport).filter(ContentReport.reporter_id == user_id).delete(synchronize_session=False)
+        db.query(Notification).filter(Notification.user_id == user_id).delete(synchronize_session=False)
+        db.query(UserFollow).filter(
+            or_(UserFollow.follower_id == user_id, UserFollow.following_id == user_id)
+        ).delete(synchronize_session=False)
+        db.query(AdminMemoComment).filter(AdminMemoComment.author_user_id == user_id).delete(synchronize_session=False)
+        db.query(AdminMemo).filter(AdminMemo.author_user_id == user_id).delete(synchronize_session=False)
+        db.query(UserPersonalizationConsent).filter(UserPersonalizationConsent.user_id == user_id).delete(synchronize_session=False)
+        db.query(UserTasteProfile).filter(UserTasteProfile.user_id == user_id).delete(synchronize_session=False)
+        db.query(UserPhoneNumber).filter(UserPhoneNumber.user_id == user_id).delete(synchronize_session=False)
+        db.query(MyPageProfile).filter(MyPageProfile.user_id == user_id).delete(synchronize_session=False)
+        db.query(MyPageSetting).filter(MyPageSetting.user_id == user_id).delete(synchronize_session=False)
+        db.delete(user)
+        db.commit()
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="사용자 삭제 처리 중 오류가 발생했습니다.") from error
+
+    return {
+        "success": True,
+        "message": "계정과 귀속된 베타 코드를 삭제했습니다.",
+        "deleted_user_id": int(user_id),
+        "deleted_beta_access_codes": int(deleted_beta_access_codes),
     }
 
 

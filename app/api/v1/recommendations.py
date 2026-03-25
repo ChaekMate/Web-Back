@@ -9,6 +9,7 @@ import re
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -64,6 +65,95 @@ THEME_LABELS = {
     "chat": "대화",
 }
 RECENT_BESTSELLER_WINDOW_DAYS = 90
+DEFAULT_CHAT_RECOMMEND_BOOK_COUNT = 3
+MAX_CHAT_RECOMMEND_BOOK_COUNT = 5
+BOOK_COUNT_WORD_MAP = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "네": 4,
+    "넷": 4,
+    "다섯": 5,
+}
+PREFERENCE_AXIS_ALIASES = {
+    "growth": "growth",
+    "성장": "growth",
+    "self-improvement": "growth",
+    "selfhelp": "growth",
+    "self-help": "growth",
+    "자기계발": "growth",
+    "goals": "growth",
+    "goal": "growth",
+    "목표": "growth",
+    "healing": "healing",
+    "힐링": "healing",
+    "위로": "healing",
+    "essay": "healing",
+    "에세이": "healing",
+    "humanities": "humanities",
+    "humanity": "humanities",
+    "human": "humanities",
+    "인문": "humanities",
+    "philosophy": "humanities",
+    "철학": "humanities",
+    "history": "humanities",
+    "역사": "humanities",
+    "society": "humanities",
+    "사회": "humanities",
+    "사회과학": "humanities",
+    "politics": "humanities",
+    "정치": "humanities",
+    "psychology": "humanities",
+    "심리": "humanities",
+    "science": "science",
+    "과학": "science",
+    "technology": "science",
+    "기술": "science",
+    "기술공학": "science",
+    "ai": "science",
+    "인공지능": "science",
+    "economics": "economics",
+    "economy": "economics",
+    "경제": "economics",
+    "business": "economics",
+    "management": "economics",
+    "경영": "economics",
+    "경제경영": "economics",
+    "finance": "economics",
+    "investment": "economics",
+    "investing": "economics",
+    "투자": "economics",
+    "art": "art",
+    "arts": "art",
+    "예술": "art",
+    "design": "art",
+    "디자인": "art",
+    "novel": "healing",
+    "소설": "healing",
+    "essay": "healing",
+    "에세이": "healing",
+    "poetry": "healing",
+    "시": "healing",
+}
+SENSITIVE_OFF_AXIS_AXES = {"economics", "art"}
+REQUEST_AXIS_HINTS = {
+    "humanities": ["인문", "철학", "역사", "사회", "정치", "심리"],
+    "science": ["과학", "기술", "인공지능", "ai", "공학", "자연과학"],
+    "growth": ["성장", "자기계발", "목표", "동기부여", "커리어"],
+    "healing": ["힐링", "위로", "치유", "휴식", "에세이", "감성"],
+    "economics": ["경제", "경영", "비즈니스", "투자", "재테크", "금융"],
+    "art": ["예술", "미술", "음악", "디자인", "영화", "사진"],
+}
+REQUEST_STYLE_HINTS = {
+    "reflective": ["삶", "인생", "생각", "의미", "가치", "질문", "마음", "내면", "사유", "돌아보"],
+    "easy_read": ["술술", "쉽게", "편하게", "가볍게", "부담 없이", "읽기 좋은", "잘 읽히는"],
+    "gentle": ["자극 덜", "자극은 덜", "잔잔", "차분", "부드럽", "편안", "위로", "힐링"],
+    "growth_focus": ["성장", "나아가", "변화", "동기", "자기계발", "커리어", "영감"],
+    "personal_fit": ["취향", "잘 맞는", "나한테 맞는", "내게 맞는", "가장 잘 맞는"],
+}
 
 
 def get_theme_label(theme: str | None) -> str:
@@ -132,6 +222,611 @@ def _enforce_recent_popular_mix(selected_books: list[Book], candidate_books: lis
             break
 
     return ordered[:limit]
+
+
+def _enforce_recent_popular_only(selected_books: list[Book], candidate_books: list[Book], limit: int) -> list[Book]:
+    ordered: list[Book] = []
+    seen_ids: set[int] = set()
+
+    for book in selected_books:
+        if not _is_recent_popular_book(book) or book.id in seen_ids:
+            continue
+        ordered.append(book)
+        seen_ids.add(book.id)
+        if len(ordered) >= limit:
+            return ordered[:limit]
+
+    for book in candidate_books:
+        if not _is_recent_popular_book(book) or book.id in seen_ids:
+            continue
+        ordered.append(book)
+        seen_ids.add(book.id)
+        if len(ordered) >= limit:
+            break
+
+    return ordered[:limit]
+
+
+def _extract_requested_book_count(message: str, explicit_count: int | None = None) -> int:
+    if explicit_count is not None:
+        return max(1, min(MAX_CHAT_RECOMMEND_BOOK_COUNT, int(explicit_count)))
+
+    text = str(message or "").strip().lower()
+    if not text:
+        return DEFAULT_CHAT_RECOMMEND_BOOK_COUNT
+
+    digit_match = re.search(r"(\d+)\s*(권|개)", text)
+    if digit_match:
+        return max(1, min(MAX_CHAT_RECOMMEND_BOOK_COUNT, int(digit_match.group(1))))
+
+    for word, count in BOOK_COUNT_WORD_MAP.items():
+        if re.search(rf"{word}\s*(권|개)", text) or re.search(rf"{word}(?:\s*권)?\s*(만\s*)?(추천|골라|뽑)", text):
+            return count
+
+    return DEFAULT_CHAT_RECOMMEND_BOOK_COUNT
+
+
+def _canonical_preference_axis(value: str | None) -> str:
+    raw = str(value or "").strip().lower().replace("_", "-")
+    if not raw:
+        return ""
+    return PREFERENCE_AXIS_ALIASES.get(raw, raw)
+
+
+def _extract_requested_axes(message: str) -> set[str]:
+    text = str(message or "").strip().lower()
+    if not text:
+        return set()
+
+    requested_axes: set[str] = set()
+    for axis, hints in REQUEST_AXIS_HINTS.items():
+        if any(hint.lower() in text for hint in hints):
+            requested_axes.add(axis)
+    return requested_axes
+
+
+def _extract_request_style_tags(message: str) -> set[str]:
+    text = str(message or "").strip().lower()
+    if not text:
+        return set()
+
+    tags: set[str] = set()
+    for tag, hints in REQUEST_STYLE_HINTS.items():
+        if any(hint.lower() in text for hint in hints):
+            tags.add(tag)
+    return tags
+
+
+def _extract_profile_preference_context(profile) -> dict:
+    serialized = PersonalizationService.serialize_profile(profile)
+    axis_weights: dict[str, float] = {}
+
+    def _extract_names(key: str, limit: int, min_weight: float = 0.0) -> list[str]:
+        values: list[str] = []
+        for item in serialized.get(key, []):
+            if not isinstance(item, dict):
+                continue
+            weight = float(item.get("weight", 0.0) or 0.0)
+            if weight < min_weight:
+                continue
+            canonical = _canonical_preference_axis(item.get("name"))
+            if canonical:
+                axis_weights[canonical] = max(axis_weights.get(canonical, 0.0), weight)
+            if canonical and canonical not in values:
+                values.append(canonical)
+            if len(values) >= limit:
+                break
+        return values
+
+    preferred_themes = _extract_names("preferred_themes", 2, 0.2)
+    preferred_categories = _extract_names("preferred_categories", 2, 0.18)
+    preferred_keywords = [
+        str(item.get("name", "")).strip().lower()
+        for item in serialized.get("preferred_keywords", [])
+        if isinstance(item, dict) and str(item.get("name", "")).strip()
+    ][:8]
+    avoided_themes = set(_extract_names("avoided_themes", 4))
+    avoided_categories = set(_extract_names("avoided_categories", 6))
+
+    labels: list[str] = []
+    for key in ("preferred_categories", "preferred_themes"):
+        for item in serialized.get(key, []):
+            if not isinstance(item, dict):
+                continue
+            localized = _localize_compare_text(str(item.get("name", "")).strip())
+            localized = localized.replace("경제/경영", "경제").strip()
+            if localized and localized not in labels:
+                labels.append(localized)
+            if len(labels) >= 3:
+                break
+        if len(labels) >= 3:
+            break
+
+    return {
+        "preferred_themes": preferred_themes,
+        "preferred_categories": preferred_categories,
+        "preferred_axes": set(preferred_themes + preferred_categories),
+        "preferred_keywords": set(preferred_keywords),
+        "avoided_axes": set(avoided_themes) | set(avoided_categories),
+        "preference_labels": labels,
+        "axis_weights": axis_weights,
+        "priority_axes": [axis for axis, _ in sorted(axis_weights.items(), key=lambda item: item[1], reverse=True)[:2]],
+    }
+
+
+def _extract_book_axes(book: Book) -> tuple[str, set[str], set[str]]:
+    theme = _canonical_preference_axis(getattr(book, "theme", ""))
+    categories = {
+        _canonical_preference_axis(value)
+        for value in PersonalizationService._split_tags(getattr(book, "category", ""))
+    }
+    categories.discard("")
+    keywords = {
+        str(token).strip().lower()
+        for token in PersonalizationService._extract_book_keywords(book)
+        if str(token).strip()
+    }
+    return theme, categories, keywords
+
+
+def _extract_keyword_axes(keywords: set[str]) -> set[str]:
+    keyword_axis_map = {
+        "humanities": ["인문", "철학", "역사", "사회", "정치", "심리", "사유", "논술", "문해력"],
+        "science": ["과학", "기술", "인공지능", "ai", "공학", "우주"],
+        "growth": ["성장", "자기계발", "목표", "루틴", "동기", "습관"],
+        "healing": ["힐링", "위로", "에세이", "소설", "시집", "감정", "마음", "휴식"],
+        "economics": ["경제", "경영", "투자", "포트폴리오", "주식", "재테크", "금융", "돈", "부동산", "자산"],
+        "art": ["예술", "미술", "디자인", "뮤지컬", "시집", "사진", "그림"],
+    }
+    resolved: set[str] = set()
+    for keyword in keywords:
+        compact = str(keyword).strip().lower()
+        if not compact:
+            continue
+        for axis, signals in keyword_axis_map.items():
+            if any(signal.lower() in compact for signal in signals):
+                resolved.add(axis)
+    return resolved
+
+
+def _extract_book_surface_axes(book: Book) -> set[str]:
+    surface_text = " ".join(
+        [
+            str(getattr(book, "title", "") or ""),
+            str(getattr(book, "category", "") or ""),
+            str(getattr(book, "theme", "") or ""),
+        ]
+    ).lower()
+    resolved: set[str] = set()
+    for axis, hints in REQUEST_AXIS_HINTS.items():
+        if any(hint.lower() in surface_text for hint in hints):
+            resolved.add(axis)
+    return resolved
+
+
+def _score_book_request_alignment(book: Book, requested_axes: set[str], style_tags: set[str]) -> int:
+    theme, categories, keywords = _extract_book_axes(book)
+    keyword_axes = _extract_keyword_axes(keywords)
+    surface_axes = _extract_book_surface_axes(book)
+    axis_hits = ({theme} | categories | keyword_axes | surface_axes) - {""}
+    title_text = str(getattr(book, "title", "") or "").lower()
+    description_text = str(getattr(book, "description", "") or "").strip().lower()
+    text = " ".join(
+        [
+            title_text,
+            str(getattr(book, "category", "") or ""),
+            description_text,
+        ]
+    ).lower()
+
+    score = 0
+    easy_positive_tokens = ["에세이", "소설", "편지", "일상", "산문", "위로", "부엌", "외로움", "감정", "조각들", "발라드", "시집"]
+    dense_academic_tokens = ["원서발췌", "학설", "탐구", "교재", "훈련", "개론", "총론", "강의", "주해", "영문판"]
+
+    if requested_axes:
+        if theme and theme in requested_axes:
+            score += 90
+        if categories & requested_axes:
+            score += 100
+        if surface_axes & requested_axes:
+            score += 45
+        if not (({theme} | categories | surface_axes) & requested_axes):
+            score -= 140
+        off_axis_hits = (axis_hits - requested_axes) & {"science", "economics", "art"}
+        if off_axis_hits and not (requested_axes & off_axis_hits):
+            score -= 55 * len(off_axis_hits)
+
+    if "reflective" in style_tags:
+        if axis_hits & {"humanities", "healing", "growth"}:
+            score += 35
+        if any(token in text for token in ["삶", "인생", "의미", "가치", "마음", "내면", "철학", "사유", "행복", "고독", "질문", "역사", "인간", "자유", "문명", "사회", "진실", "세계", "존엄", "영적"]):
+            score += 45
+        if requested_axes & {"humanities"} and not any(token in text for token in ["삶", "인생", "의미", "가치", "마음", "내면", "철학", "사유", "행복", "고독", "질문", "역사", "인간", "자유", "문명", "사회", "진실", "세계", "존엄", "영적"]):
+            score -= 70
+        if any(token in text for token in ["초등", "어린이", "아동", "수학", "과학", "실무", "자동차", "정비", "미로", "문제집"]):
+            score -= 120
+        if any(token in text for token in ["야구", "스포츠", "맛집", "후식", "식탁", "여행", "미식", "요리", "브랜딩", "브랜드", "마케팅", "ai", "인공지능", "기술", "공학", "회사", "직장", "취업", "안내서"]):
+            score -= 110
+        if any(token in text for token in ["데이트", "첫사랑", "로맨스", "연애"]):
+            score -= 120
+
+    if "easy_read" in style_tags:
+        if axis_hits & {"healing", "humanities"}:
+            score += 30
+        if any(token in text for token in easy_positive_tokens):
+            score += 35
+        if any(token in text for token in ["난해", "심오", "전문", "실무", "정비", "수학", "미로", "문제집", "경정비"]):
+            score -= 95
+        if any(token in text for token in ["브랜딩", "브랜드", "마케팅", "인공지능", "기술", "공학", "자동차", "정비", "특별판", "포토카드", "아크릴", "시즌", "회사", "직장", "취업", "안내서"]):
+            score -= 100
+        if not any(token in text for token in easy_positive_tokens):
+            score -= 65
+
+    if "gentle" in style_tags:
+        if axis_hits & {"healing", "humanities"}:
+            score += 35
+        if any(token in text for token in ["잔잔", "차분", "부드럽", "편안", "위로", "일상", "감정", "마음"]):
+            score += 30
+        if any(token in text for token in ["스릴러", "복수", "잔혹", "대반전", "범죄", "악마", "공포", "추격"]):
+            score -= 140
+        if any(token in text for token in ["특별판", "포토카드", "아크릴", "시즌", "브랜딩", "마케팅", "인공지능", "기술", "공학", "자동차", "정비", "회사", "직장", "취업", "안내서"]):
+            score -= 110
+        if not any(token in text for token in easy_positive_tokens):
+            score -= 55
+
+    if "growth_focus" in style_tags:
+        if axis_hits & {"growth", "humanities", "healing"}:
+            score += 35
+        if any(token in text for token in ["성장", "변화", "통찰", "습관", "자기", "인생", "마음"]):
+            score += 30
+        if any(token in text for token in ["스릴러", "복수", "범죄", "공포"]):
+            score -= 110
+        if any(token in text for token in ["정치", "음모론", "거짓말", "혐오", "민주주의", "1등급", "수능", "기출", "내신", "필기", "문제"]):
+            score -= 110
+
+    if any(token in text for token in ["초등", "어린이", "아동", "유아", "청소년", "학습", "문제집", "교재", "미로", "1등급", "수능", "기출", "내신", "필기"]):
+        score -= 130
+
+    if any(token in text for token in ["자동차", "정비", "실무", "자격증", "수험", "문제집", "미로", "워크북"]):
+        score -= 120
+
+    if "personal_fit" in style_tags:
+        if axis_hits & {"growth", "humanities", "healing"}:
+            score += 40
+        if any(token in text for token in ["불안", "마음", "인생", "행복", "관계", "심리", "어른", "삶", "회복", "위로", "편지", "외로움", "태도"]):
+            score += 35
+        if any(token in text for token in ["야구", "스포츠", "정치", "투쟁", "시민", "브랜딩", "마케팅", "인공지능", "기술", "미식", "맛", "농사", "창업", "회사", "직장", "취업", "안내서", "에로", "만화", "악역", "전생", "복수", "스릴러"]):
+            score -= 120
+        if not any(token in text for token in ["불안", "마음", "인생", "행복", "관계", "심리", "어른", "삶", "회복", "위로", "편지", "외로움", "태도"]):
+            score -= 60
+
+    if style_tags & {"reflective", "easy_read", "gentle", "personal_fit"} and any(token in text for token in dense_academic_tokens):
+        score -= 120
+
+    if (
+        any(token in title_text for token in ["세트", "전집", "전권", "특별판", "포토카드", "아크릴", "굿즈", "백과"])
+        or re.search(r"\d+\s*~\s*\d+\s*권", title_text)
+        or re.search(r"전\s*\d+\s*권", title_text)
+    ):
+        score -= 220
+
+    if len(description_text) < 40:
+        score -= 80
+
+    if any(token in title_text for token in ["10대", "청소년", "반드시 알아야 할"]):
+        score -= 130
+
+    return score
+
+
+def _score_book_preference_axes(book: Book, context: dict | None) -> float:
+    if not context:
+        return 0.0
+
+    axis_weights: dict[str, float] = context.get("axis_weights", {}) or {}
+    if not axis_weights:
+        return 0.0
+
+    theme, categories, _ = _extract_book_axes(book)
+    surface_axes = _extract_book_surface_axes(book)
+    matched_axes = ({theme} | categories | surface_axes) & set(axis_weights.keys())
+    if not matched_axes:
+        return 0.0
+
+    weighted = sorted((axis_weights.get(axis, 0.0) for axis in matched_axes), reverse=True)
+    return sum(weighted[:2]) * 100.0
+
+
+def _request_alignment_floor(requested_axes: set[str], style_tags: set[str]) -> int:
+    floor = -140
+    if style_tags:
+        floor = max(floor, 10)
+    if "growth_focus" in style_tags:
+        floor = max(floor, 15)
+    if {"easy_read", "gentle"} & style_tags:
+        floor = max(floor, 25)
+    if requested_axes & {"humanities"} and "reflective" in style_tags:
+        floor = max(floor, 35)
+    return floor
+
+
+def _book_matches_hard_preferences(book: Book, context: dict, fit_score: float) -> bool:
+    theme, categories, keywords = _extract_book_axes(book)
+    preferred_axes: set[str] = context.get("preferred_axes", set())
+    preferred_keywords: set[str] = context.get("preferred_keywords", set())
+
+    if theme and theme in preferred_axes:
+        return True
+    if categories & preferred_axes:
+        return True
+    if preferred_keywords and keywords & preferred_keywords and fit_score >= 55:
+        return True
+    if not preferred_axes and fit_score >= 68:
+        return True
+    return False
+
+
+def _book_matches_requested_axes(book: Book, requested_axes: set[str]) -> bool:
+    if not requested_axes:
+        return True
+
+    theme, categories, _ = _extract_book_axes(book)
+    surface_axes = _extract_book_surface_axes(book)
+    if theme and theme in requested_axes:
+        return True
+    if categories & requested_axes:
+        return True
+
+    return bool(surface_axes & requested_axes)
+
+
+def _book_hits_excluded_axis(book: Book, context: dict) -> bool:
+    theme, categories, _ = _extract_book_axes(book)
+    _, _, keywords = _extract_book_axes(book)
+    avoided_axes: set[str] = context.get("avoided_axes", set())
+    preferred_axes: set[str] = context.get("preferred_axes", set())
+
+    if theme and theme in avoided_axes:
+        return True
+    if categories & avoided_axes:
+        return True
+
+    sensitive_hits = ({theme} | categories | _extract_keyword_axes(keywords)) & SENSITIVE_OFF_AXIS_AXES
+    if sensitive_hits and not (sensitive_hits & preferred_axes):
+        return True
+    return False
+
+
+def _fetch_recent_axis_books(
+    db: Session,
+    *,
+    requested_axes: set[str],
+    profile,
+    exclude_ids: set[int],
+    limit: int,
+    preference_context: dict | None,
+    style_tags: set[str] | None = None,
+) -> tuple[list[Book], dict[int, dict]]:
+    if not requested_axes or limit <= 0:
+        return [], {}
+    alignment_floor = _request_alignment_floor(requested_axes, style_tags or set())
+
+    recent_books = (
+        db.query(Book)
+        .filter(Book.published_date >= _recent_bestseller_cutoff_date())
+        .order_by(
+            Book.published_date.desc(),
+            Book.is_popular.desc(),
+            Book.click_count.desc(),
+            Book.review_count.desc(),
+            Book.rating.desc(),
+            Book.id.desc(),
+        )
+        .limit(max(60, limit * 20))
+        .all()
+    )
+
+    fit_detail_map: dict[int, dict] = {}
+    filtered: list[tuple[Book, float]] = []
+    for book in recent_books:
+        if book.id in exclude_ids:
+            continue
+        if not _book_matches_requested_axes(book, requested_axes):
+            continue
+        alignment_score = _score_book_request_alignment(book, requested_axes, style_tags or set())
+        if alignment_score < alignment_floor:
+            continue
+        if profile and preference_context:
+            scored = PersonalizationService.score_book_fit(profile, book)
+            fit_detail_map[book.id] = scored
+            if _book_hits_excluded_axis(book, preference_context):
+                continue
+            score = float(scored.get("fit_score", 0.0)) + float(alignment_score)
+        else:
+            score = float(getattr(book, "rating", 0.0) or 0.0) * 10.0 + float(alignment_score)
+        filtered.append((book, score))
+
+    filtered.sort(
+        key=lambda row: (
+            -row[1],
+            -int(getattr(row[0], "click_count", 0) or 0),
+            -int(getattr(row[0], "review_count", 0) or 0),
+            -float(getattr(row[0], "rating", 0.0) or 0.0),
+            -((getattr(row[0], "published_date", None) or datetime.min.date()).toordinal()),
+            -int(getattr(row[0], "id", 0) or 0),
+        )
+    )
+
+    return [book for book, _ in filtered[:limit]], fit_detail_map
+
+
+def _fetch_recent_profile_aligned_books(
+    db: Session,
+    *,
+    profile,
+    exclude_ids: set[int],
+    limit: int,
+    preference_context: dict | None,
+    requested_axes: set[str] | None = None,
+    style_tags: set[str] | None = None,
+) -> tuple[list[Book], dict[int, dict]]:
+    if not profile or not preference_context or limit <= 0:
+        return [], {}
+    alignment_floor = _request_alignment_floor(requested_axes or set(), style_tags or set())
+
+    recent_books = (
+        db.query(Book)
+        .filter(Book.published_date >= _recent_bestseller_cutoff_date())
+        .order_by(
+            Book.published_date.desc(),
+            Book.is_popular.desc(),
+            Book.click_count.desc(),
+            Book.review_count.desc(),
+            Book.rating.desc(),
+            Book.id.desc(),
+        )
+        .limit(max(80, limit * 24))
+        .all()
+    )
+
+    fit_detail_map: dict[int, dict] = {}
+    filtered: list[tuple[Book, dict]] = []
+    for book in recent_books:
+        if book.id in exclude_ids:
+            continue
+        alignment_score = _score_book_request_alignment(book, requested_axes or set(), style_tags or set())
+        if alignment_score < alignment_floor:
+            continue
+        scored = PersonalizationService.score_book_fit(profile, book)
+        fit_detail_map[book.id] = scored
+        if _book_hits_excluded_axis(book, preference_context):
+            continue
+        if not _book_matches_hard_preferences(book, preference_context, float(scored.get("fit_score", 0.0))):
+            continue
+        filtered.append((book, scored))
+
+    filtered.sort(
+        key=lambda row: (
+            -_score_book_request_alignment(row[0], requested_axes or set(), style_tags or set()),
+            -float(row[1].get("fit_score", 0.0)),
+            -int(getattr(row[0], "click_count", 0) or 0),
+            -int(getattr(row[0], "review_count", 0) or 0),
+            -float(getattr(row[0], "rating", 0.0) or 0.0),
+            -((getattr(row[0], "published_date", None) or datetime.min.date()).toordinal()),
+            -int(getattr(row[0], "id", 0) or 0),
+        )
+    )
+
+    return [book for book, _ in filtered[:limit]], fit_detail_map
+
+
+def _build_curated_recent_candidate_books(
+    db: Session,
+    *,
+    profile,
+    exclude_ids: set[int],
+    limit: int,
+    preference_context: dict | None,
+    requested_axes: set[str],
+    style_tags: set[str],
+) -> tuple[list[Book], dict[int, dict]]:
+    if limit <= 0:
+        return [], {}
+
+    alignment_floor = _request_alignment_floor(requested_axes, style_tags)
+    recent_books = (
+        db.query(Book)
+        .filter(Book.published_date >= _recent_bestseller_cutoff_date())
+        .order_by(
+            Book.published_date.desc(),
+            Book.is_popular.desc(),
+            Book.click_count.desc(),
+            Book.review_count.desc(),
+            Book.rating.desc(),
+            Book.id.desc(),
+        )
+        .limit(max(240, limit * 18))
+        .all()
+    )
+
+    fit_detail_map: dict[int, dict] = {}
+    ranked_rows: list[tuple[float, int, float, float, Book]] = []
+
+    for book in recent_books:
+        if book.id in exclude_ids:
+            continue
+        if requested_axes and not _book_matches_requested_axes(book, requested_axes):
+            continue
+
+        alignment_score = _score_book_request_alignment(book, requested_axes, style_tags)
+        if alignment_score < alignment_floor:
+            continue
+
+        if preference_context and _book_hits_excluded_axis(book, preference_context):
+            continue
+
+        preference_score = _score_book_preference_axes(book, preference_context)
+        fit_score = 0.0
+        if profile:
+            scored = PersonalizationService.score_book_fit(profile, book)
+            fit_detail_map[book.id] = scored
+            fit_score = float(scored.get("fit_score", 0.0))
+
+        total_score = (
+            float(alignment_score) * 3.0
+            + float(preference_score)
+            + float(fit_score)
+            + float(int(getattr(book, "click_count", 0) or 0)) * 0.05
+            + float(int(getattr(book, "review_count", 0) or 0)) * 0.1
+            + float(getattr(book, "rating", 0.0) or 0.0) * 8.0
+        )
+        ranked_rows.append((total_score, alignment_score, preference_score, fit_score, book))
+
+    ranked_rows.sort(
+        key=lambda row: (
+            -row[0],
+            -row[1],
+            -row[2],
+            -row[3],
+            -int(getattr(row[4], "click_count", 0) or 0),
+            -int(getattr(row[4], "review_count", 0) or 0),
+            -float(getattr(row[4], "rating", 0.0) or 0.0),
+            -((getattr(row[4], "published_date", None) or datetime.min.date()).toordinal()),
+            -int(getattr(row[4], "id", 0) or 0),
+        )
+    )
+
+    return [book for _, _, _, _, book in ranked_rows[:limit]], fit_detail_map
+
+
+def _build_personalized_recommend_reason(book: Book, scored: dict | None, context: dict) -> str:
+    labels = [label for label in context.get("preference_labels", []) if label][:2]
+    facets = (scored or {}).get("facet_scores") or {}
+    detail_parts: list[str] = []
+
+    if float(facets.get("theme", 0.0) or 0.0) >= 60:
+        detail_parts.append("선호 테마와의 결이 분명합니다")
+    if float(facets.get("category", 0.0) or 0.0) >= 55:
+        detail_parts.append("자주 읽는 카테고리와 잘 맞닿아 있습니다")
+    if float(facets.get("keyword", 0.0) or 0.0) >= 50:
+        detail_parts.append("관심 키워드가 여러 지점에서 겹칩니다")
+
+    if not detail_parts:
+        fit_reason = str((scored or {}).get("fit_reason") or "").strip()
+        if fit_reason and fit_reason != "추천 데이터 기반으로 선별했습니다":
+            detail_parts.append(fit_reason)
+
+    if _is_recent_popular_book(book):
+        detail_parts.append("최근 인기 도서 안에서도 취향 적합도가 높습니다")
+
+    if labels:
+        intro = f"{'·'.join(labels)} 성향과 가장 가깝습니다."
+    else:
+        intro = "지금의 독서 성향과 가장 가깝습니다."
+
+    if detail_parts:
+        return f"{intro} {detail_parts[0]}."
+    return f"{intro} 최신 인기 도서 중에서도 취향 적합도가 높아 우선 추천합니다."
 
 
 def _clean_compare_phrase(value: str | None) -> str:
@@ -589,54 +1284,16 @@ def _build_conversational_recommendation_message(
         }
         context_line = pick(context_by_theme.get(first_theme, neutral_openers), 6)
 
-    if any(word in lower for word in ["우울", "불안", "지치", "힘들", "외롭", "슬프", "번아웃"]):
-        book_templates = [
-            "먼저 '{a}'부터 가볍게 시작하고, 이어서 '{b}'로 확장해보세요.",
-            "초반에는 '{a}'를 추천드리고, 두 번째로 '{b}'를 이어 읽으면 흐름이 좋아요.",
-            "'{a}'와 '{b}' 조합이 지금 질문 맥락과 가장 안정적으로 맞아요.",
-        ]
-    else:
-        book_templates = [
-            "'{a}'부터 확인해보시면 왜 이 조합을 추천했는지 바로 감이 오실 거예요.",
-            "첫 선택으로 '{a}'를 권하고, 취향에 맞으면 비슷한 결로 더 좁혀드릴게요.",
-            "우선 '{a}' 한 권만 먼저 보셔도 방향 판단이 쉬울 거예요.",
-        ]
-
     if len(titles) >= 2:
-        book_line = pick(book_templates, 7).format(a=titles[0], b=titles[1])
+        book_line = (
+            f"이번에는 '{titles[0]}'와 '{titles[1]}'처럼 지금 질문과 정서에 맞닿는 책들을 중심으로 골랐어요."
+        )
     elif len(titles) == 1:
-        book_line = pick(book_templates, 8).format(a=titles[0], b=titles[0])
+        book_line = f"이번 추천은 '{titles[0]}' 한 권에 집중했어요. 지금 질문과 가장 직접적으로 맞닿아 있기 때문이에요."
     else:
-        book_line = pick(
-            [
-                "이번에는 추천 후보를 좁게 잡아 올렸으니 상단 순서대로 보시면 됩니다.",
-                "상단에 노출된 순서가 현재 질문 적합도 기준 우선순위예요.",
-                "우선 앞쪽에 배치된 책부터 확인하시면 시간 낭비를 줄일 수 있어요.",
-            ],
-            9,
-        )
+        book_line = "이번 추천은 지금 질문과 맞닿는 정서와 주제 결을 우선으로 좁혀서 골랐어요."
 
-    follow_up = (
-        pick(
-            [
-                "원하시면 다음 답변에서 길이, 분위기, 난이도까지 더 촘촘하게 맞춰드릴게요.",
-                "다음엔 피하고 싶은 키워드까지 반영해서 더 날카롭게 좁혀드릴 수 있어요.",
-                "원하면 한 권씩 비교해서 지금 시점에 가장 맞는 1권만 골라드릴게요.",
-            ],
-            10,
-        )
-        if not fallback_applied
-        else pick(
-            [
-                "원하시면 다음 답변에서 선호/비선호 키워드를 더 받아서 정확도를 높일게요.",
-                "다음에는 원하는 분위기와 피하고 싶은 소재를 함께 반영해 다시 추리겠습니다.",
-                "추가 조건을 주시면 같은 테마 안에서도 더 정밀하게 다시 추천할게요.",
-            ],
-            11,
-        )
-    )
-
-    return f"{opener} {context_line} {book_line} {follow_up}"
+    return f"{opener} {context_line} {book_line}"
 
 
 def _safe_load_list_json(raw: str) -> list:
@@ -736,6 +1393,13 @@ def chat_recommendation(
     can_use_personalization = PersonalizationConsentService.is_agreed(db, current_user.id)
     profile = PersonalizationService.get_profile(db, current_user.id) if can_use_personalization else None
     profile_summary = profile.profile_summary if profile else ""
+    requested_book_count = _extract_requested_book_count(
+        request.message,
+        getattr(request, "book_count", None),
+    )
+    requested_axes = _extract_requested_axes(request.message)
+    request_style_tags = _extract_request_style_tags(request.message)
+    quality_first_request = bool(requested_axes or request_style_tags or ("취향" in str(request.message or "") and "맞" in str(request.message or "")))
     intent = RecommendationService.classify_user_intent(request.message)
 
     # 0) 추천 요청이 아닌 일반 대화는 챗봇 답변만 반환
@@ -853,19 +1517,152 @@ def chat_recommendation(
         history_limit=20,
         max_ids=120,
     )
+    active_excluded_ids = [] if quality_first_request else recent_excluded_ids
 
     fallback_message, books, theme = RecommendationService.get_recommendations(
         db=db,
         message=request.message,
-        limit=12,
-        exclude_book_ids=recent_excluded_ids,
+        limit=max(18, requested_book_count * 6),
+        exclude_book_ids=active_excluded_ids,
     )
 
-    if len(books) < 5:
+    preference_context = _extract_profile_preference_context(profile) if profile else None
+    fit_detail_map: dict[int, dict] = {}
+
+    if preference_context:
+        priority_axes = set(preference_context.get("priority_axes", []) or [])
+        lowered_message = str(request.message or "")
+        if not requested_axes and "취향" in lowered_message and ("잘 맞" in lowered_message or "가장" in lowered_message):
+            requested_axes = priority_axes
+        if not request_style_tags:
+            if "humanities" in priority_axes:
+                request_style_tags.add("reflective")
+            if "growth" in priority_axes:
+                request_style_tags.add("growth_focus")
+            if "healing" in priority_axes or "healing" in (preference_context.get("preferred_axes", set()) or set()):
+                request_style_tags.add("gentle")
+    alignment_floor = _request_alignment_floor(requested_axes, request_style_tags)
+
+    if profile:
+        candidate_limit = max(30, requested_book_count * 12)
+        candidate_query = RecommendationService._apply_recent_popular_filter(db.query(Book))
+        if active_excluded_ids:
+            candidate_query = candidate_query.filter(~Book.id.in_(active_excluded_ids))
+        recent_candidate_books = RecommendationService._order_recent_popular(candidate_query).limit(candidate_limit).all()
+
+        if recent_candidate_books:
+            ranked_rows: list[tuple[Book, dict]] = []
+            for book in recent_candidate_books:
+                scored = PersonalizationService.score_book_fit(profile, book)
+                fit_detail_map[book.id] = scored
+                ranked_rows.append((book, scored))
+
+            ranked_rows.sort(
+                key=lambda row: (
+                    -_score_book_request_alignment(row[0], requested_axes, request_style_tags),
+                    -_score_book_preference_axes(row[0], preference_context),
+                    0 if _book_matches_requested_axes(row[0], requested_axes) else 1,
+                    0 if _book_matches_hard_preferences(row[0], preference_context, float(row[1].get("fit_score", 0.0))) else 1,
+                    1 if _book_hits_excluded_axis(row[0], preference_context) else 0,
+                    -float(row[1].get("fit_score", 0.0)),
+                    -int(getattr(row[0], "click_count", 0) or 0),
+                    -int(getattr(row[0], "review_count", 0) or 0),
+                    -float(getattr(row[0], "rating", 0.0) or 0.0),
+                    -((getattr(row[0], "published_date", None) or datetime.min.date()).toordinal()),
+                    -int(getattr(row[0], "id", 0) or 0),
+                )
+            )
+
+            if requested_axes:
+                requested_rows = [row for row in ranked_rows if _book_matches_requested_axes(row[0], requested_axes)]
+                if requested_rows:
+                    ranked_rows = requested_rows + [row for row in ranked_rows if row not in requested_rows]
+
+            prioritized_rows = [
+                row for row in ranked_rows
+                if _book_matches_hard_preferences(row[0], preference_context, float(row[1].get("fit_score", 0.0)))
+                and _book_matches_requested_axes(row[0], requested_axes)
+                and not _book_hits_excluded_axis(row[0], preference_context)
+                and _score_book_request_alignment(row[0], requested_axes, request_style_tags) >= alignment_floor
+            ]
+            secondary_rows = [
+                row for row in ranked_rows
+                if row not in prioritized_rows
+                and _book_matches_requested_axes(row[0], requested_axes)
+                and not _book_hits_excluded_axis(row[0], preference_context)
+                and _score_book_request_alignment(row[0], requested_axes, request_style_tags) >= alignment_floor
+            ]
+            books = [book for book, _ in (prioritized_rows + secondary_rows)[: max(18, requested_book_count * 6)]]
+
+    curated_books, curated_scores = _build_curated_recent_candidate_books(
+        db,
+        profile=profile,
+        exclude_ids=set(active_excluded_ids),
+        limit=max(24, requested_book_count * 8),
+        preference_context=preference_context,
+        requested_axes=requested_axes,
+        style_tags=request_style_tags,
+    )
+    top_curated_alignment = (
+        _score_book_request_alignment(curated_books[0], requested_axes, request_style_tags)
+        if curated_books else -999
+    )
+    if (
+        not curated_books
+        or len(curated_books) < requested_book_count
+        or top_curated_alignment < (alignment_floor + 25)
+    ):
+        relaxed_books, relaxed_scores = _build_curated_recent_candidate_books(
+            db,
+            profile=profile,
+            exclude_ids=set(),
+            limit=max(24, requested_book_count * 8),
+            preference_context=preference_context,
+            requested_axes=requested_axes,
+            style_tags=request_style_tags,
+        )
+        if relaxed_books:
+            curated_books = relaxed_books
+            curated_scores = relaxed_scores
+    if curated_books:
+        books = curated_books
+        fit_detail_map.update(curated_scores)
+
+    if requested_axes:
+        requested_axis_books = [book for book in books if _book_matches_requested_axes(book, requested_axes)]
+        if requested_axis_books and len(requested_axis_books) >= requested_book_count:
+            books = requested_axis_books
+        else:
+            supplemental_books, supplemental_scores = _fetch_recent_axis_books(
+                db,
+                requested_axes=requested_axes,
+                profile=profile,
+                exclude_ids=set(active_excluded_ids),
+                limit=max(18, requested_book_count * 6),
+                preference_context=preference_context,
+                style_tags=request_style_tags,
+            )
+            if supplemental_books:
+                merged_books: list[Book] = []
+                seen_ids: set[int] = set()
+                for book in requested_axis_books + supplemental_books:
+                    if book.id in seen_ids:
+                        continue
+                    merged_books.append(book)
+                    seen_ids.add(book.id)
+                books = merged_books
+                fit_detail_map.update(supplemental_scores)
+
+    if len(books) < requested_book_count:
+        recent_cutoff_date = _recent_bestseller_cutoff_date()
         existing_ids = [book.id for book in books]
-        extra_query = db.query(Book)
-        if recent_excluded_ids:
-            extra_query = extra_query.filter(~Book.id.in_(recent_excluded_ids))
+        extra_query = db.query(Book).filter(
+            Book.theme == theme,
+            Book.published_date >= recent_cutoff_date,
+            or_(Book.is_popular.is_(True), Book.click_count > 0),
+        )
+        if active_excluded_ids:
+            extra_query = extra_query.filter(~Book.id.in_(active_excluded_ids))
         if existing_ids:
             extra_query = extra_query.filter(~Book.id.in_(existing_ids))
         extra_books = (
@@ -877,11 +1674,15 @@ def chat_recommendation(
                 Book.published_date.desc(),
                 Book.id.desc(),
             )
-            .limit(5 - len(books))
+            .limit(requested_book_count - len(books))
             .all()
         )
-        if len(extra_books) < (5 - len(books)):
-            fallback_extra_query = db.query(Book)
+        if len(extra_books) < (requested_book_count - len(books)):
+            fallback_extra_query = db.query(Book).filter(
+                Book.theme == theme,
+                Book.published_date >= recent_cutoff_date,
+                or_(Book.is_popular.is_(True), Book.click_count > 0),
+            )
             if existing_ids:
                 fallback_extra_query = fallback_extra_query.filter(~Book.id.in_(existing_ids))
             fallback_extra_books = (
@@ -893,7 +1694,7 @@ def chat_recommendation(
                     Book.published_date.desc(),
                     Book.id.desc(),
                 )
-                .limit((5 - len(books)) - len(extra_books))
+                .limit((requested_book_count - len(books)) - len(extra_books))
                 .all()
             )
             extra_books.extend(fallback_extra_books)
@@ -903,17 +1704,122 @@ def chat_recommendation(
     ai_result = AIFeatureService.recommend_books(
         message=(
             f"{request.message}\n"
-            "추가 지침: 최근 3개월 이내 인기도서/베스트셀러를 우선 추천하고, "
-            "최종 5권 중 최소 3권은 최신 인기 도서로 구성해줘. "
-            "오래된 책만 반복해서 추천하지 마."
+            f"추가 지침: 최근 3개월 이내 인기도서/베스트셀러만 추천하고, 총 {requested_book_count}권만 골라줘. "
+            "사용자 상위 취향 축과 직접 맞닿는 책을 우선하고, 취향과 무관한 축의 책은 제외해줘. "
+            "각 추천 이유는 반드시 사용자의 독서 성향 근거를 중심으로 설명해줘."
         ),
         profile_summary=profile_summary or "",
         candidate_books=books,
-        top_k=min(5, len(books)),
+        top_k=min(requested_book_count, len(books)),
     )
 
-    selected_books = ai_result.get("books") or books
-    selected_books = _enforce_recent_popular_mix(selected_books, books, min(5, len(selected_books) or 5))
+    selected_pool: list[Book] = []
+    seen_selected_ids: set[int] = set()
+    for book in (ai_result.get("books") or []) + books:
+        if book.id in seen_selected_ids:
+            continue
+        selected_pool.append(book)
+        seen_selected_ids.add(book.id)
+
+    selected_books = selected_pool or books
+    selected_books = _enforce_recent_popular_mix(selected_books, books, requested_book_count)
+    selected_books = sorted(
+        selected_books,
+        key=lambda book: (
+            -_score_book_request_alignment(book, requested_axes, request_style_tags),
+            -_score_book_preference_axes(book, preference_context),
+            -int(getattr(book, "click_count", 0) or 0),
+            -int(getattr(book, "review_count", 0) or 0),
+            -float(getattr(book, "rating", 0.0) or 0.0),
+            -((getattr(book, "published_date", None) or datetime.min.date()).toordinal()),
+            -int(getattr(book, "id", 0) or 0),
+        ),
+    )
+
+    if profile and preference_context:
+        aligned_books: list[Book] = []
+        seen_ids: set[int] = set()
+
+        for book in selected_books:
+            scored = fit_detail_map.get(book.id) or PersonalizationService.score_book_fit(profile, book)
+            fit_detail_map[book.id] = scored
+            if _book_hits_excluded_axis(book, preference_context):
+                continue
+            if not _book_matches_requested_axes(book, requested_axes):
+                continue
+            if _score_book_request_alignment(book, requested_axes, request_style_tags) < alignment_floor:
+                continue
+            if _book_matches_hard_preferences(book, preference_context, float(scored.get("fit_score", 0.0))):
+                aligned_books.append(book)
+                seen_ids.add(book.id)
+
+        for book in selected_books:
+            if book.id in seen_ids:
+                continue
+            scored = fit_detail_map.get(book.id) or PersonalizationService.score_book_fit(profile, book)
+            fit_detail_map[book.id] = scored
+            if _book_hits_excluded_axis(book, preference_context):
+                continue
+            if not _book_matches_requested_axes(book, requested_axes):
+                continue
+            if _score_book_request_alignment(book, requested_axes, request_style_tags) < alignment_floor:
+                continue
+            aligned_books.append(book)
+            seen_ids.add(book.id)
+            if len(aligned_books) >= requested_book_count:
+                break
+
+        for book in books:
+            if book.id in seen_ids:
+                continue
+            scored = fit_detail_map.get(book.id) or PersonalizationService.score_book_fit(profile, book)
+            fit_detail_map[book.id] = scored
+            if _book_hits_excluded_axis(book, preference_context):
+                continue
+            if not _book_matches_requested_axes(book, requested_axes):
+                continue
+            if _score_book_request_alignment(book, requested_axes, request_style_tags) < alignment_floor:
+                continue
+            aligned_books.append(book)
+            seen_ids.add(book.id)
+            if len(aligned_books) >= requested_book_count:
+                break
+
+        selected_books = aligned_books[:requested_book_count]
+
+    if requested_axes:
+        selected_books = [book for book in selected_books if _book_matches_requested_axes(book, requested_axes)]
+
+    if len(selected_books) < requested_book_count:
+        if requested_axes:
+            supplemental_books, supplemental_scores = _fetch_recent_axis_books(
+                db,
+                requested_axes=requested_axes,
+                profile=profile,
+                exclude_ids={book.id for book in selected_books} | set(active_excluded_ids),
+                limit=requested_book_count - len(selected_books),
+                preference_context=preference_context,
+                style_tags=request_style_tags,
+            )
+        else:
+            supplemental_books, supplemental_scores = _fetch_recent_profile_aligned_books(
+                db,
+                profile=profile,
+                exclude_ids={book.id for book in selected_books} | set(active_excluded_ids),
+                limit=requested_book_count - len(selected_books),
+                preference_context=preference_context,
+                requested_axes=requested_axes,
+                style_tags=request_style_tags,
+            )
+        fit_detail_map.update(supplemental_scores)
+        for book in supplemental_books:
+            if _score_book_request_alignment(book, requested_axes, request_style_tags) < alignment_floor:
+                continue
+            if book.id not in {existing.id for existing in selected_books}:
+                selected_books.append(book)
+            if len(selected_books) >= requested_book_count:
+                break
+
     ai_message = ai_result.get("analysis") or fallback_message
     reason_map = ai_result.get("reasons") or {}
     fallback_applied = ai_result.get("provider") == "fallback"
@@ -988,7 +1894,11 @@ def chat_recommendation(
             price=book.price,
             rating=book.rating,
             theme=get_theme_label(book.theme),
-            reason=reason_map.get(book.id, theme_reasons.get(book.theme, "추천 도서"))
+            reason=(
+                _build_personalized_recommend_reason(book, fit_detail_map.get(book.id), preference_context)
+                if profile and preference_context
+                else reason_map.get(book.id, theme_reasons.get(book.theme, "추천 도서"))
+            )
         )
         for book in selected_books
     ]

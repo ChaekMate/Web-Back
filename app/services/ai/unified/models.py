@@ -55,8 +55,13 @@ class DiscussRequest:
     topic: str
     user_message: str
     context_chunks: List[str] = field(default_factory=list)
+    recent_dialogue: str = ""
     use_web_search: bool = False
     web_search_max_uses: int = 1
+    current_question: str = ""
+    question_case: str = ""
+    persona_name: str = ""
+    persona_instruction: str = ""
 
 
 @dataclass

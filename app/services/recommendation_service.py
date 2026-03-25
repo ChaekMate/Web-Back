@@ -230,6 +230,14 @@ class RecommendationService:
         )
 
     @staticmethod
+    def _apply_recent_popular_filter(query):
+        cutoff = RecommendationService._recent_bestseller_cutoff_date()
+        return query.filter(
+            Book.published_date >= cutoff,
+            or_(Book.is_popular.is_(True), Book.click_count > 0),
+        )
+
+    @staticmethod
     def classify_user_intent(message: str) -> str:
         text = re.sub(r"\s+", " ", (message or "").strip().lower())
         if not text:
@@ -735,7 +743,9 @@ class RecommendationService:
                     Book.title.ilike(like),
                     Book.keywords.ilike(like),
                 ])
-            strong_query = db.query(Book).filter(or_(*entity_filters))
+            strong_query = RecommendationService._apply_recent_popular_filter(
+                db.query(Book).filter(or_(*entity_filters))
+            )
             if excluded_ids:
                 strong_query = strong_query.filter(~Book.id.in_(excluded_ids))
             strong_entity_books = (
@@ -776,7 +786,9 @@ class RecommendationService:
                     theme,
                 )
 
-        themed_query = db.query(Book).filter(Book.theme.in_(target_themes))
+        themed_query = RecommendationService._apply_recent_popular_filter(
+            db.query(Book).filter(Book.theme.in_(target_themes))
+        )
         if excluded_ids:
             themed_query = themed_query.filter(~Book.id.in_(excluded_ids))
 
@@ -801,7 +813,7 @@ class RecommendationService:
                     Book.category.ilike(like),
                     Book.author.ilike(like),
                 ])
-            matched_query = db.query(Book)
+            matched_query = RecommendationService._apply_recent_popular_filter(db.query(Book))
             if excluded_ids:
                 matched_query = matched_query.filter(~Book.id.in_(excluded_ids))
             matched_books = (
@@ -812,7 +824,7 @@ class RecommendationService:
                 .all()
             )
 
-        recent_priority_query = db.query(Book).filter(Book.published_date >= recent_cutoff_date)
+        recent_priority_query = RecommendationService._apply_recent_popular_filter(db.query(Book))
         if target_themes:
             recent_priority_query = recent_priority_query.filter(Book.theme.in_(target_themes))
         if excluded_ids:
@@ -823,7 +835,7 @@ class RecommendationService:
             .all()
         )
 
-        broader_recent_query = db.query(Book).filter(Book.published_date >= recent_cutoff_date)
+        broader_recent_query = RecommendationService._apply_recent_popular_filter(db.query(Book))
         if excluded_ids:
             broader_recent_query = broader_recent_query.filter(~Book.id.in_(excluded_ids))
         broader_recent_books = (
@@ -852,7 +864,9 @@ class RecommendationService:
         # 제외 집합으로 인해 후보가 부족하면 같은 테마에서 보충
         if len(book_pool) < limit:
             current_ids = {book.id for book in book_pool}
-            fallback_query = db.query(Book).filter(Book.theme.in_(target_themes))
+            fallback_query = RecommendationService._apply_recent_popular_filter(
+                db.query(Book).filter(Book.theme.in_(target_themes))
+            )
             if current_ids:
                 fallback_query = fallback_query.filter(~Book.id.in_(current_ids))
             fallback_books = (
